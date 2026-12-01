@@ -345,3 +345,83 @@ fn cancelled_before_writer_publication_is_not_transmitted_by_resume() {
     assert!(!s.has_resumed_packet());
     assert!(!s.pending());
 }
+
+#[test]
+fn retained_limit_includes_alias_only_replay_and_credits_alias_replacement() {
+    let mut state = MqttState::new(4, false).with_retained_limit(13);
+    state
+        .handle_incoming_packet(&mut Packet::ConnAck(ConnAck {
+            session_present: false,
+            code: ConnectReturnCode::Success,
+            properties: Some(ConnAckProperties {
+                topic_alias_max: Some(2),
+                ..Default::default()
+            }),
+        }))
+        .unwrap();
+    let alias = Some(PublishProperties {
+        topic_alias: Some(1),
+        ..Default::default()
+    });
+    state
+        .handle_outgoing_packet(Request::Publish(Publish::new(
+            "topic",
+            QoS::AtMostOnce,
+            vec![],
+            alias.clone(),
+        )))
+        .unwrap();
+    let error = state
+        .handle_outgoing_packet(Request::Publish(Publish::new(
+            "",
+            QoS::AtLeastOnce,
+            b"data".to_vec(),
+            alias.clone(),
+        )))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        rumqttc::v5::StateError::RetainedStateFull {
+            maximum: 13,
+            observed: 14
+        }
+    ));
+    state
+        .handle_outgoing_packet(Request::Publish(Publish::new(
+            "new",
+            QoS::AtMostOnce,
+            vec![],
+            alias.clone(),
+        )))
+        .unwrap();
+    assert!(matches!(
+        state.handle_outgoing_packet(Request::Publish(Publish::new("", QoS::AtLeastOnce, b"data".to_vec(), alias))).unwrap(),
+        Some(Packet::Publish(Publish { pkid: 1, topic, .. })) if topic.is_empty()
+    ));
+}
+
+#[test]
+fn retained_limit_refuses_deferred_ack_without_spending_its_identity() {
+    let mut state = state(true).with_retained_limit(3);
+    state
+        .handle_incoming_packet(&mut Packet::Publish(publish(QoS::ExactlyOnce, 42, false)))
+        .unwrap();
+    let properties = PubRecProperties {
+        reason_string: Some("four".into()),
+        user_properties: Vec::new(),
+    };
+    assert!(matches!(
+        state.handle_outgoing_packet(Request::PubRec(PubRec::new(42, Some(properties)))),
+        Err(rumqttc::v5::StateError::RetainedStateFull {
+            maximum: 3,
+            observed: 4
+        })
+    ));
+    assert_eq!(state.acknowledgement_kind(42).unwrap(), 5);
+    assert!(matches!(
+        state
+            .handle_outgoing_packet(Request::PubRec(PubRec::new(42, None)))
+            .unwrap(),
+        Some(Packet::PubRec(_))
+    ));
+}

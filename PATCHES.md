@@ -207,3 +207,18 @@ Validation on macOS arm64, Rust 1.97.0, based on `111f5ddac9b77c8f493a5595607a26
 
 All compilation/tests used build-slot with incremental compilation disabled.
 Optional transports, broker interoperability and the reconnecting EventLoop were not run.
+
+## Bound retained variable MQTT backing inside state admission
+
+Fixed protocol tables use the configured identifier domain. The optional
+variable limit covers retained publication data, subscription QoS backing and,
+for MQTT 5, aliases and deferred acknowledgement properties. Check at the
+existing insertions and replacements before changing the state. A retained
+alias-only publication includes its canonical replay topic. Replacement
+credits only the value departing at that owner. Expose the maximum and attempted
+size in the refusal. Upstream has no aggregate retained-byte admission.
+
+Regression coverage in `runtime_state` and `runtime_v5_state` exercises
+publication and subscription refusal, room released by acknowledgements,
+canonical alias-only replay, alias replacement and deferred ACK admission
+without changing the manual acknowledgement's identity.

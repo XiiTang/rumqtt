@@ -20,6 +20,9 @@ use std::{io, time::Instant};
 /// Errors during state handling
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
+    /// Variable backing retained by the MQTT state would exceed the selected limit.
+    #[error("MQTT retained state would use {observed} bytes (limit {maximum})")]
+    RetainedStateFull { maximum: usize, observed: usize },
     /// Io Error while state is passed to network
     #[error("Io error: {0:?}")]
     Io(#[from] io::Error),
@@ -88,6 +91,7 @@ impl From<mqttbytes::Error> for StateError {
 // Any missing acks from the broker are detected during the next recycled use of packet ids
 #[derive(Debug, Clone)]
 pub struct MqttState {
+    retained_limit: usize,
     publication_retirements: Vec<PublicationRetirement>,
     transmission_flags: std::collections::BTreeMap<u16, RuntimeArc<RuntimeAtomicBool>>,
     /// Status of last ping
@@ -146,12 +150,75 @@ pub struct MqttState {
     outgoing_expiry_started: HashMap<u16, Instant>,
 }
 
+macro_rules! acknowledgement_properties_clone_bytes {
+    ($packet:expr) => {
+        $packet.properties.as_ref().map_or(0, |properties| {
+            properties.reason_string.as_ref().map_or(0, String::len)
+                + properties.user_properties.len() * std::mem::size_of::<(String, String)>()
+                + properties
+                    .user_properties
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum::<usize>()
+        })
+    };
+}
+
 impl MqttState {
+    /// Limit variable protocol backing. Fixed tables use the selected packet-ID domain.
+    pub fn with_retained_limit(mut self, maximum: usize) -> Self {
+        self.retained_limit = maximum;
+        self
+    }
+
+    fn fit_retained(&self, replaced: usize, added: usize) -> Result<(), StateError> {
+        if self.retained_limit == usize::MAX {
+            return Ok(());
+        }
+        let observed = self
+            .variable_bytes()
+            .saturating_sub(replaced)
+            .saturating_add(added);
+        if observed > self.retained_limit {
+            return Err(StateError::RetainedStateFull {
+                maximum: self.retained_limit,
+                observed,
+            });
+        }
+        Ok(())
+    }
+
+    fn variable_bytes(&self) -> usize {
+        self.outgoing_pub
+            .iter()
+            .flatten()
+            .chain(self.collision.iter())
+            .map(Self::publication_memory_bound)
+            .sum::<usize>()
+            + self
+                .outgoing_sub
+                .values()
+                .map(|qos| qos.capacity() * std::mem::size_of::<QoS>())
+                .sum::<usize>()
+            + self
+                .topic_alises
+                .values()
+                .chain(self.outgoing_aliases.values())
+                .map(Bytes::len)
+                .sum::<usize>()
+            + self
+                .completing_packets
+                .values()
+                .map(Self::acknowledgement_memory)
+                .sum::<usize>()
+    }
+
     /// Creates new mqtt state. Same state should be used during a
     /// connection for persistent sessions while new state should
     /// instantiated for clean sessions
     pub fn new(max_inflight: u16, manual_acks: bool) -> Self {
         MqttState {
+            retained_limit: usize::MAX,
             publication_retirements: Vec::new(),
             transmission_flags: Default::default(),
             await_pingresp: false,
@@ -578,6 +645,10 @@ impl MqttState {
                     .cloned()
                     .ok_or(StateError::InvalidState)?;
             } else {
+                self.fit_retained(
+                    self.topic_alises.get(&alias).map_or(0, Bytes::len),
+                    publish.topic.len(),
+                )?;
                 Self::insert_alias(
                     &mut self.topic_alises,
                     alias,
@@ -809,6 +880,46 @@ impl MqttState {
             return Err(StateError::OutgoingCapacity);
         }
 
+        let alias = publish.properties.as_ref().and_then(|p| p.topic_alias);
+        let collision = publish.qos != QoS::AtMostOnce
+            && publish.pkid != 0
+            && self
+                .outgoing_pub
+                .get(usize::from(publish.pkid))
+                .is_some_and(Option::is_some);
+        let retained = if publish.qos == QoS::AtMostOnce {
+            0
+        } else if collision {
+            Self::publication_memory_bound(&publish)
+        } else {
+            Self::publication_clone_bytes(&publish)
+                + if publish.topic.is_empty() {
+                    alias
+                        .and_then(|id| self.outgoing_aliases.get(&id))
+                        .map_or(0, Bytes::len)
+                } else {
+                    0
+                }
+        };
+        let (replaced, alias_bytes) = if collision {
+            (
+                self.collision
+                    .as_ref()
+                    .map_or(0, Self::publication_memory_bound),
+                0,
+            )
+        } else if let Some(id) = alias.filter(|_| !publish.topic.is_empty()) {
+            (
+                self.outgoing_aliases.get(&id).map_or(0, Bytes::len),
+                publish.topic.len(),
+            )
+        } else {
+            (0, 0)
+        };
+        if retained != 0 || alias_bytes != 0 {
+            self.fit_retained(replaced, retained + alias_bytes)?;
+        }
+
         if publish.qos != QoS::AtMostOnce {
             if publish.pkid == 0 {
                 publish.pkid = self.next_available_packet_id()?;
@@ -900,6 +1011,14 @@ impl MqttState {
         if id == 0 || !self.incoming_ack.contains(id) || self.incoming_done.contains_key(&id) {
             return Err(StateError::Unsolicited(puback.pkid));
         }
+        if self.defer_write_completion {
+            self.fit_retained(
+                self.completing_packets
+                    .get(&id)
+                    .map_or(0, Self::acknowledgement_memory),
+                acknowledgement_properties_clone_bytes!(puback),
+            )?;
+        }
         let token = self.mark_completing(id)?;
         if self.defer_write_completion {
             self.completing_packets
@@ -917,6 +1036,14 @@ impl MqttState {
         let id = pubrec.pkid as usize;
         if id == 0 || !self.incoming_pub.contains(id) || self.incoming_done.contains_key(&id) {
             return Err(StateError::Unsolicited(pubrec.pkid));
+        }
+        if self.defer_write_completion {
+            self.fit_retained(
+                self.completing_packets
+                    .get(&id)
+                    .map_or(0, Self::acknowledgement_memory),
+                acknowledgement_properties_clone_bytes!(pubrec),
+            )?;
         }
         self.incoming_rec.set(id, false);
         if self.defer_write_completion {
@@ -978,6 +1105,7 @@ impl MqttState {
         if subscription.filters.is_empty() {
             return Err(StateError::EmptySubscription);
         }
+        self.fit_retained(0, subscription.filters.len() * std::mem::size_of::<QoS>())?;
         let id = self.next_available_packet_id()?;
         subscription.pkid = id;
         self.outgoing_sub
@@ -1172,6 +1300,22 @@ impl MqttState {
                         .map(|(k, v)| k.capacity() + v.capacity())
                         .sum::<usize>()
                     + v.subscription_identifiers.capacity() * std::mem::size_of::<usize>()
+            })
+    }
+    fn publication_clone_bytes(p: &Publish) -> usize {
+        p.topic.len()
+            + p.payload.len()
+            + p.properties.as_ref().map_or(0, |properties| {
+                properties.response_topic.as_ref().map_or(0, String::len)
+                    + properties.content_type.as_ref().map_or(0, String::len)
+                    + properties.correlation_data.as_ref().map_or(0, Bytes::len)
+                    + properties.user_properties.len() * std::mem::size_of::<(String, String)>()
+                    + properties
+                        .user_properties
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
+                    + properties.subscription_identifiers.len() * std::mem::size_of::<usize>()
             })
     }
     /// A caller may reject this bound before changing protocol state. Estimates

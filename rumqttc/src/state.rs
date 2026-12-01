@@ -14,6 +14,9 @@ use std::{io, time::Instant};
 /// Errors during state handling
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
+    /// Variable backing retained by the MQTT state would exceed the selected limit.
+    #[error("MQTT retained state would use {observed} bytes (limit {maximum})")]
+    RetainedStateFull { maximum: usize, observed: usize },
     /// Io Error while state is passed to network
     #[error("Io error: {0:?}")]
     Io(#[from] io::Error),
@@ -47,6 +50,7 @@ pub enum StateError {
 // Any missing acks from the broker are detected during the next recycled use of packet ids
 #[derive(Debug, Clone)]
 pub struct MqttState {
+    retained_limit: usize,
     publication_retirements: Vec<PublicationRetirement>,
     transmission_flags: std::collections::BTreeMap<u16, RuntimeArc<RuntimeAtomicBool>>,
     /// Status of last ping
@@ -105,11 +109,49 @@ impl MqttState {
             + 100 * std::mem::size_of::<Event>()
     }
 
+    /// Limit variable protocol backing. Fixed tables use the selected packet-ID domain.
+    pub fn with_retained_limit(mut self, maximum: usize) -> Self {
+        self.retained_limit = maximum;
+        self
+    }
+
+    fn fit_retained(&self, replaced: usize, added: usize) -> Result<(), StateError> {
+        if self.retained_limit == usize::MAX {
+            return Ok(());
+        }
+        let observed = self
+            .variable_bytes()
+            .saturating_sub(replaced)
+            .saturating_add(added);
+        if observed > self.retained_limit {
+            return Err(StateError::RetainedStateFull {
+                maximum: self.retained_limit,
+                observed,
+            });
+        }
+        Ok(())
+    }
+
+    fn variable_bytes(&self) -> usize {
+        self.outgoing_pub
+            .iter()
+            .flatten()
+            .chain(self.collision.iter())
+            .map(|publish| publish.topic.len() + publish.payload.len())
+            .sum::<usize>()
+            + self
+                .outgoing_sub
+                .values()
+                .map(|qos| qos.capacity() * std::mem::size_of::<QoS>())
+                .sum::<usize>()
+    }
+
     /// Creates new mqtt state. Same state should be used during a
     /// connection for persistent sessions while new state should
     /// instantiated for clean sessions
     pub fn new(max_inflight: u16, manual_acks: bool) -> Self {
         MqttState {
+            retained_limit: usize::MAX,
             publication_retirements: Vec::new(),
             transmission_flags: Default::default(),
             await_pingresp: false,
@@ -579,6 +621,19 @@ impl MqttState {
     /// it buy wrapping publish in packet
     fn outgoing_publish(&mut self, mut publish: Publish) -> Result<Option<Packet>, StateError> {
         if publish.qos != QoS::AtMostOnce {
+            let collision = publish.pkid != 0
+                && self
+                    .outgoing_pub
+                    .get(usize::from(publish.pkid))
+                    .is_some_and(Option::is_some);
+            let replaced = if collision {
+                self.collision
+                    .as_ref()
+                    .map_or(0, |old| old.topic.len() + old.payload.len())
+            } else {
+                0
+            };
+            self.fit_retained(replaced, publish.topic.len() + publish.payload.len())?;
             if publish.pkid == 0 {
                 publish.pkid = self.next_available_packet_id()?;
             }
@@ -698,6 +753,7 @@ impl MqttState {
             return Err(StateError::EmptySubscription);
         }
 
+        self.fit_retained(0, subscription.filters.len() * std::mem::size_of::<QoS>())?;
         let pkid = self.next_available_packet_id()?;
         subscription.pkid = pkid;
         self.outgoing_sub.insert(

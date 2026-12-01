@@ -198,3 +198,38 @@ fn initial_allocation_bound_covers_actual_retained_state() {
         assert!(state.retained_bytes() <= MqttState::initial_memory_bound(count));
     }
 }
+
+#[test]
+fn retained_limit_refuses_before_publish_or_subscription_and_releases_on_ack() {
+    let mut state = MqttState::new(4, false).with_retained_limit(14);
+    let Some(Packet::Publish(first)) = state
+        .handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce, 0, false)))
+        .unwrap()
+    else {
+        panic!("expected a PUBLISH")
+    };
+    assert_eq!(first.pkid, 1);
+    assert!(matches!(
+        state.handle_outgoing_packet(Request::Subscribe(Subscribe::new("a", QoS::AtMostOnce))),
+        Err(rumqttc::StateError::RetainedStateFull {
+            maximum: 14,
+            observed: 15
+        })
+    ));
+    assert!(matches!(
+        state.handle_outgoing_packet(Request::Publish(publish(QoS::AtLeastOnce, 0, false))),
+        Err(rumqttc::StateError::RetainedStateFull {
+            maximum: 14,
+            observed: 28
+        })
+    ));
+    state
+        .handle_incoming_packet(Packet::PubAck(PubAck::new(first.pkid)))
+        .unwrap();
+    assert!(matches!(
+        state
+            .handle_outgoing_packet(Request::Subscribe(Subscribe::new("a", QoS::AtMostOnce)))
+            .unwrap(),
+        Some(Packet::Subscribe(Subscribe { pkid: 2, .. }))
+    ));
+}
