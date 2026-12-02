@@ -63,6 +63,16 @@ keeps the separate writer refusal.
 
 ## Admission and header integration
 
+Boundless uses the original outgoing subscription tables as the sole
+correlation and result-count checkpoint. SUBACK in both editions and MQTT 5
+UNSUBACK look up the ID before checking the result count. The count failure
+keeps the original record and reports the expected and actual counts. Unknown
+IDs and a SUBACK that grants QoS above the request keep their existing paths.
+Upstream 0.25.1 does not compare these result counts in the incoming packet
+handler. The state tests exercise a correlated short result for SUBACK in
+both editions and for MQTT 5 UNSUBACK. Boundless maps the distinction in
+`protocols/mqtt/state.rs` and `protocols/mqtt5/state.rs`.
+
 `MqttState::initial_memory_bound` exposes a conservative allocation bound before
 constructing state or opening a transport. Boundary tests compare it with actual
 retained allocations. The Runtime owns the corresponding reservation throughout

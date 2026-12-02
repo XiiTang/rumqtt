@@ -26,6 +26,14 @@ pub enum StateError {
     /// Received a packet (ack) which isn't asked for
     #[error("Received unsolicited ack pkid: {0}")]
     Unsolicited(u16),
+    /// A correlated subscription acknowledgement did not have one result per filter.
+    #[error("Expected {expected} subscription results, received {actual}")]
+    SubscriptionResultCount {
+        /// Number of initial filters.
+        expected: usize,
+        /// Number of returned results.
+        actual: usize,
+    },
     /// Last pingreq isn't acked
     #[error("Last pingreq isn't acked")]
     AwaitPingResp,
@@ -445,7 +453,13 @@ impl MqttState {
             .outgoing_sub
             .get(&ack.pkid)
             .ok_or(StateError::Unsolicited(ack.pkid))?;
-        if requested.len() != ack.return_codes.len() || requested.iter().zip(&ack.return_codes)
+        if requested.len() != ack.return_codes.len() {
+            return Err(StateError::SubscriptionResultCount {
+                expected: requested.len(),
+                actual: ack.return_codes.len(),
+            });
+        }
+        if requested.iter().zip(&ack.return_codes)
             .any(|(requested, actual)| matches!(actual, SubscribeReasonCode::Success(qos) if *qos as u8 > *requested as u8)) {
             return Err(StateError::WrongPacket);
         }
@@ -881,6 +895,22 @@ mod test {
         publish.pkid = pkid;
         publish.qos = qos;
         publish
+    }
+
+    #[test]
+    fn correlated_suback_length_keeps_the_outstanding_subscription() {
+        let mut mqtt = build_mqttstate();
+        mqtt.outgoing_sub
+            .insert(3, vec![QoS::AtLeastOnce, QoS::AtLeastOnce]);
+        let ack = SubAck::new(3, vec![SubscribeReasonCode::Failure]);
+        assert!(matches!(
+            mqtt.handle_incoming_suback(&ack),
+            Err(StateError::SubscriptionResultCount {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert!(mqtt.outgoing_sub.contains_key(&3));
     }
 
     fn build_mqttstate() -> MqttState {

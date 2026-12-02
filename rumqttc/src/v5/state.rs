@@ -37,6 +37,14 @@ pub enum StateError {
     /// Received a packet (ack) which isn't asked for
     #[error("Received unsolicited ack pkid: {0}")]
     Unsolicited(u16),
+    /// A correlated subscription acknowledgement did not have one result per filter.
+    #[error("Expected {expected} subscription results, received {actual}")]
+    SubscriptionResultCount {
+        /// Number of initial filters.
+        expected: usize,
+        /// Number of returned results.
+        actual: usize,
+    },
     /// Last pingreq isn't acked
     #[error("Last pingreq isn't acked")]
     AwaitPingResp,
@@ -559,11 +567,11 @@ impl MqttState {
             .outgoing_sub
             .get(&suback.pkid)
             .ok_or(StateError::Unsolicited(suback.pkid))?;
-        if requested.len() != suback.return_codes.len()
-            || requested
-                .iter()
-                .zip(&suback.return_codes)
-                .any(|(q, c)| matches!(c, SubscribeReasonCode::Success(v) if *v as u8 > *q as u8))
+        Self::subscription_result_count(requested.len(), suback.return_codes.len())?;
+        if requested
+            .iter()
+            .zip(&suback.return_codes)
+            .any(|(q, c)| matches!(c, SubscribeReasonCode::Success(v) if *v as u8 > *q as u8))
         {
             return Err(StateError::WrongPacket);
         }
@@ -575,11 +583,20 @@ impl MqttState {
         &mut self,
         unsuback: &mut UnsubAck,
     ) -> Result<Option<Packet>, StateError> {
-        if self.outgoing_unsub.get(&unsuback.pkid).copied() != Some(unsuback.reasons.len()) {
-            return Err(StateError::Unsolicited(unsuback.pkid));
-        }
+        let expected = *self
+            .outgoing_unsub
+            .get(&unsuback.pkid)
+            .ok_or(StateError::Unsolicited(unsuback.pkid))?;
+        Self::subscription_result_count(expected, unsuback.reasons.len())?;
         self.outgoing_unsub.remove(&unsuback.pkid);
         Ok(None)
+    }
+
+    fn subscription_result_count(expected: usize, actual: usize) -> Result<(), StateError> {
+        if expected != actual {
+            return Err(StateError::SubscriptionResultCount { expected, actual });
+        }
+        Ok(())
     }
 
     fn handle_incoming_connack(
@@ -1542,6 +1559,45 @@ mod test {
         publish.pkid = pkid;
         publish.qos = qos;
         publish
+    }
+
+    #[test]
+    fn correlated_suback_length_keeps_the_outstanding_subscription() {
+        let mut mqtt = build_mqttstate();
+        mqtt.outgoing_sub
+            .insert(3, vec![QoS::AtLeastOnce, QoS::AtLeastOnce]);
+        let mut ack = SubAck {
+            pkid: 3,
+            return_codes: vec![SubscribeReasonCode::Failure],
+            properties: None,
+        };
+        assert!(matches!(
+            mqtt.handle_incoming_suback(&mut ack),
+            Err(StateError::SubscriptionResultCount {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert!(mqtt.outgoing_sub.contains_key(&3));
+    }
+
+    #[test]
+    fn correlated_unsuback_length_keeps_the_outstanding_unsubscription() {
+        let mut mqtt = build_mqttstate();
+        mqtt.outgoing_unsub.insert(3, 2);
+        let mut ack = UnsubAck {
+            pkid: 3,
+            reasons: vec![UnsubAckReason::Success],
+            properties: None,
+        };
+        assert!(matches!(
+            mqtt.handle_incoming_unsuback(&mut ack),
+            Err(StateError::SubscriptionResultCount {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert_eq!(mqtt.outgoing_unsub.get(&3), Some(&2));
     }
 
     fn build_mqttstate() -> MqttState {
