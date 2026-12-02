@@ -169,6 +169,8 @@ pub enum Error {
     BoundaryCrossed(usize),
     #[error("Packet is malformed")]
     MalformedPacket,
+    #[error("MQTT 5 property count {observed} exceeds {maximum}")]
+    PropertyCountExceeded { maximum: usize, observed: usize },
     #[error("Remaining length is malformed")]
     MalformedRemainingLength,
     #[error("Invalid property type = {0}")]

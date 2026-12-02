@@ -463,7 +463,14 @@ fn validate_property_occurrence(
         return Err(Error::InvalidPropertyType(id));
     }
     *count += 1;
-    if *count > 1024 || (!repeat && *seen & (1u64 << id) != 0) {
+    const MAXIMUM: usize = 1024;
+    if *count > MAXIMUM {
+        return Err(Error::PropertyCountExceeded {
+            maximum: MAXIMUM,
+            observed: *count,
+        });
+    }
+    if !repeat && *seen & (1u64 << id) != 0 {
         return Err(Error::MalformedPacket);
     }
     *seen |= 1u64 << id;

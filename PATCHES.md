@@ -51,6 +51,16 @@ Eight fixed-wire and boundary regressions are in `tests/runtime_v5_codec.rs`.
 The Runtime receive adapter uses this decoder and preserves original property
 order; MQTT 5 outgoing encoding/state and explicit recovery are still pending.
 
+The existing inbound property-count guard reports the maximum and the first
+excess identifier. Boundless's `src/protocols/mqtt/codec.rs::convert` uses
+those fields for its MQTT 5 limit failure. The original codec integration
+added the guard in `0c43556d` to bound one parse loop before it retains each
+decoded property. Upstream 0.25.1 iterates the declared property length and
+appends repeated values without a count guard. The fork keeps its existing
+allocation cutoff and the order of structural checks. The independent AUTH
+wire regression in `tests/runtime_v5_codec.rs` asserts the typed refusal and
+keeps the separate writer refusal.
+
 ## Admission and header integration
 
 `MqttState::initial_memory_bound` exposes a conservative allocation bound before
