@@ -50,6 +50,25 @@ pub enum StateError {
     ConnectionAborted,
 }
 
+/// A fresh inbound publication that has passed native state validation.
+pub struct IncomingPublish {
+    id: u16,
+    qos: QoS,
+    acknowledgement: Option<Packet>,
+}
+
+impl IncomingPublish {
+    /// The eventual automatic acknowledgement, before native custody changes.
+    pub fn acknowledgement(&self) -> Option<&Packet> {
+        self.acknowledgement.as_ref()
+    }
+
+    /// Whether acceptance occupies an identifier in the receive window.
+    pub fn retains_identifier(&self) -> bool {
+        self.qos == QoS::ExactlyOnce || self.acknowledgement.is_none()
+    }
+}
+
 /// State of the mqtt connection.
 // Design: Methods will just modify the state of the object without doing any network operations
 // Design: All inflight queues are maintained in a pre initialized vec with index as packet id.
@@ -475,45 +494,82 @@ impl MqttState {
         Ok(None)
     }
 
-    fn handle_incoming_publish(&mut self, publish: &Publish) -> Result<Option<Packet>, StateError> {
+    /// Prepare a new QoS 1 or 2 delivery without changing native state.
+    /// Already accepted duplicates and QoS 0 use the ordinary packet entry.
+    pub fn prepare_incoming_publish(
+        &self,
+        publish: &Publish,
+    ) -> Result<Option<IncomingPublish>, StateError> {
         let id = publish.pkid as usize;
-        if publish.qos != QoS::AtMostOnce && id == 0 {
+        if publish.qos == QoS::AtMostOnce {
+            return Ok(None);
+        }
+        if id == 0 {
             return Err(StateError::WrongPacket);
+        }
+        let pub_seen = self.incoming_pub.contains(id);
+        let ack_seen = self.incoming_ack.contains(id);
+        if (pub_seen || ack_seen) && !publish.dup
+            || pub_seen && publish.qos == QoS::AtLeastOnce
+            || ack_seen && publish.qos == QoS::ExactlyOnce
+        {
+            return Err(StateError::WrongPacket);
+        }
+        if pub_seen || ack_seen {
+            return Ok(None);
+        }
+        let acknowledgement = if self.manual_acks {
+            None
+        } else if publish.qos == QoS::AtLeastOnce {
+            Some(Packet::PubAck(PubAck::new(publish.pkid)))
+        } else {
+            Some(Packet::PubRec(PubRec::new(publish.pkid)))
+        };
+        Ok(Some(IncomingPublish {
+            id: publish.pkid,
+            qos: publish.qos,
+            acknowledgement,
+        }))
+    }
+
+    /// Commit the fresh delivery after the host accepts it. Only the packet
+    /// reader can admit a new ID before the next incoming packet is processed.
+    pub fn commit_incoming_publish(&mut self, prepared: IncomingPublish) -> Option<Packet> {
+        let id = prepared.id as usize;
+        match prepared.qos {
+            QoS::AtLeastOnce => {
+                self.incoming_ack
+                    .set(id, prepared.acknowledgement.is_none());
+                if prepared.acknowledgement.is_some() {
+                    self.events
+                        .push_back(Event::Outgoing(Outgoing::PubAck(prepared.id)));
+                }
+            }
+            QoS::ExactlyOnce => {
+                self.incoming_pub.insert(id);
+                self.incoming_rec
+                    .set(id, prepared.acknowledgement.is_none());
+                if prepared.acknowledgement.is_some() {
+                    self.events
+                        .push_back(Event::Outgoing(Outgoing::PubRec(prepared.id)));
+                }
+            }
+            QoS::AtMostOnce => unreachable!("new QoS 1 or 2 publish"),
+        }
+        self.last_incoming = Instant::now();
+        prepared.acknowledgement
+    }
+
+    fn handle_incoming_publish(&mut self, publish: &Publish) -> Result<Option<Packet>, StateError> {
+        if let Some(prepared) = self.prepare_incoming_publish(publish)? {
+            return Ok(self.commit_incoming_publish(prepared));
         }
         match publish.qos {
             QoS::AtMostOnce => Ok(None),
-            QoS::AtLeastOnce => {
-                if self.incoming_pub.contains(id)
-                    || (self.incoming_ack.contains(id) && !publish.dup)
-                {
-                    return Err(StateError::WrongPacket);
-                }
-                self.incoming_ack.insert(id);
-                if !self.manual_acks {
-                    return self.outgoing_puback(PubAck::new(publish.pkid));
-                }
-                Ok(None)
-            }
-            QoS::ExactlyOnce => {
-                if self.incoming_ack.contains(id) {
-                    return Err(StateError::WrongPacket);
-                }
-                if self.incoming_pub.contains(id) {
-                    if !publish.dup {
-                        return Err(StateError::WrongPacket);
-                    }
-                    if self.incoming_rec.contains(id) {
-                        return Ok(None);
-                    }
-                    return self.outgoing_pubrec(PubRec::new(publish.pkid));
-                }
-                self.incoming_pub.insert(id);
-                self.incoming_rec.insert(id);
-                if !self.manual_acks {
-                    return self.outgoing_pubrec(PubRec::new(publish.pkid));
-                }
-                Ok(None)
-            }
+            QoS::AtLeastOnce if self.manual_acks => Ok(None),
+            QoS::AtLeastOnce => self.outgoing_puback(PubAck::new(publish.pkid)),
+            QoS::ExactlyOnce if self.incoming_rec.contains(publish.pkid as usize) => Ok(None),
+            QoS::ExactlyOnce => self.outgoing_pubrec(PubRec::new(publish.pkid)),
         }
     }
 
@@ -911,6 +967,21 @@ mod test {
             })
         ));
         assert!(mqtt.outgoing_sub.contains_key(&3));
+    }
+
+    #[test]
+    fn new_publication_is_only_in_native_custody_after_acceptance() {
+        let mut mqtt = build_mqttstate();
+        mqtt.manual_acks = true;
+        let publish = build_incoming_publish(QoS::ExactlyOnce, 7);
+        let staged = mqtt.prepare_incoming_publish(&publish).unwrap().unwrap();
+        assert!(!mqtt.incoming_pub.contains(7));
+        assert!(!mqtt.incoming_rec.contains(7));
+        drop(staged);
+        let staged = mqtt.prepare_incoming_publish(&publish).unwrap().unwrap();
+        mqtt.commit_incoming_publish(staged);
+        assert!(mqtt.incoming_pub.contains(7));
+        assert!(mqtt.incoming_rec.contains(7));
     }
 
     fn build_mqttstate() -> MqttState {

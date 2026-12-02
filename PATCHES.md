@@ -99,6 +99,20 @@ MQTT 5 state integration and explicit recovery remain separate required work.
 
 ## MQTT 5 externally driven state
 
+Boundless's receive queue owns the local acceptance of an inbound publication.
+Upstream 0.25.1 handles first PUBLISH, its incoming state and any automatic
+ACK in one call before returning it to client code. The standalone path still
+uses that behavior. Boundless's `protocols/mqtt/state.rs` and
+`protocols/mqtt5/state.rs` use a checked preparation for new QoS 1 and 2
+deliveries. Preparation resolves aliases and proves native fit without making
+an incoming ID acknowledgeable. MQTT 5 rechecks current fit and the write token
+before committing. After the observation append, native commit makes the
+original automatic control and duplicate state eligible. Dropping preparation
+leaves the publication available for first acceptance on retransmission.
+Existing duplicate processing and manual acknowledgement stay on their
+current native routes. The state tests stage and drop a fresh QoS 2 publish,
+then commit its replay and check the accepted state.
+
 The v5 `MqttState` now owns publication, subscription and unsubscription packet
 identifiers in one namespace; correlates acknowledgement kinds, subscription
 counts and granted QoS; and preserves negative terminal outcomes without replay.

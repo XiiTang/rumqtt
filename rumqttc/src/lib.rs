@@ -144,7 +144,7 @@ pub use mqttbytes::*;
 pub use publication_retirement::{PublicationRetirement, PublicationRetirementReason};
 #[cfg(feature = "use-rustls-no-provider")]
 use rustls_native_certs::load_native_certs;
-pub use state::{MqttState, StateError};
+pub use state::{IncomingPublish, MqttState, StateError};
 #[cfg(any(feature = "use-rustls-no-provider", feature = "use-native-tls"))]
 pub use tls::Error as TlsError;
 #[cfg(feature = "use-native-tls")]

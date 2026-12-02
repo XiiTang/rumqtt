@@ -23,7 +23,7 @@ pub use client::{
     AsyncClient, Client, ClientError, Connection, Iter, RecvError, RecvTimeoutError, TryRecvError,
 };
 pub use eventloop::{ConnectionError, Event, EventLoop};
-pub use state::{MqttState, StateError};
+pub use state::{IncomingPublish, MqttState, PublishCommit, StateError};
 
 #[cfg(feature = "use-rustls-no-provider")]
 pub use crate::tls::Error as TlsError;

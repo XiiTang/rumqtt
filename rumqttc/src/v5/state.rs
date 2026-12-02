@@ -91,6 +91,88 @@ impl From<mqttbytes::Error> for StateError {
     }
 }
 
+/// A fresh inbound delivery whose topic and native changes were checked.
+pub struct IncomingPublish {
+    id: u16,
+    qos: QoS,
+    alias: Option<(u16, Bytes)>,
+    acknowledgement: Option<Packet>,
+}
+
+impl IncomingPublish {
+    /// The eventual automatic acknowledgement, before native custody changes.
+    pub fn acknowledgement(&self) -> Option<&Packet> {
+        self.acknowledgement.as_ref()
+    }
+}
+
+/// A native transaction held from final fit through queue acceptance.
+pub struct PublishCommit<'a> {
+    state: &'a mut MqttState,
+    prepared: IncomingPublish,
+    token: Option<u64>,
+}
+
+impl PublishCommit<'_> {
+    /// Physical token to put on the already prepared automatic write.
+    pub fn completion_token(&self) -> Option<u64> {
+        self.token
+    }
+
+    /// Install the checked native changes after the application's append.
+    pub fn accepted(self) -> Option<Packet> {
+        let Self {
+            state,
+            prepared,
+            token,
+        } = self;
+        let id = prepared.id as usize;
+        if let Some((alias, topic)) = prepared.alias {
+            state.topic_alises.insert(alias, topic);
+        }
+        match prepared.qos {
+            QoS::AtLeastOnce => {
+                state.incoming_ack.insert(id);
+                if let Some(token) = token {
+                    state.incoming_done.insert(id, token);
+                }
+                if prepared.acknowledgement.is_some() {
+                    state
+                        .events
+                        .push_back(Event::Outgoing(Outgoing::PubAck(prepared.id)));
+                }
+            }
+            QoS::ExactlyOnce => {
+                state.incoming_pub.insert(id);
+                state
+                    .incoming_rec
+                    .set(id, prepared.acknowledgement.is_none());
+                if prepared.acknowledgement.is_some() {
+                    state
+                        .events
+                        .push_back(Event::Outgoing(Outgoing::PubRec(prepared.id)));
+                }
+            }
+            QoS::AtMostOnce => unreachable!("new QoS 1 or 2 publish"),
+        }
+        if let Some(token) = token {
+            state.next_completion = token & !65535;
+            state.incoming_write.insert(id, token);
+            if state.defer_write_completion {
+                let packet = prepared
+                    .acknowledgement
+                    .as_ref()
+                    .expect("write token has a packet");
+                state.completing_packets.insert(id, packet.clone());
+            } else {
+                state.acknowledgement_written(token);
+            }
+        }
+        state.last_incoming = Instant::now();
+        prepared.acknowledgement
+    }
+}
+
 /// State of the mqtt connection.
 // Design: Methods will just modify the state of the object without doing any network operations
 // Design: All inflight queues are maintained in a pre initialized vec with index as packet id.
@@ -640,12 +722,108 @@ impl MqttState {
         })
     }
 
+    /// Prepare first acceptance without making this packet acknowledgeable.
+    /// QoS 0 and duplicates of accepted publications use ordinary handling.
+    pub fn prepare_incoming_publish(
+        &self,
+        publish: &mut Publish,
+    ) -> Result<Option<IncomingPublish>, StateError> {
+        let id = publish.pkid as usize;
+        if publish.qos == QoS::AtMostOnce
+            || self.incoming_pub.contains(id)
+            || self.incoming_ack.contains(id)
+        {
+            return Ok(None);
+        }
+        let mut insert = None;
+        if let Some(alias) = publish.properties.as_ref().and_then(|p| p.topic_alias) {
+            if alias == 0 || alias > self.receive_alias_maximum {
+                return Err(StateError::InvalidAlias {
+                    alias,
+                    max: self.receive_alias_maximum,
+                });
+            }
+            if publish.topic.is_empty() {
+                publish.topic = self
+                    .topic_alises
+                    .get(&alias)
+                    .cloned()
+                    .ok_or(StateError::InvalidState)?;
+            } else {
+                Self::check_alias(
+                    &self.topic_alises,
+                    alias,
+                    &publish.topic,
+                    self.alias_bytes_maximum,
+                )?;
+                self.fit_retained(
+                    self.topic_alises.get(&alias).map_or(0, Bytes::len),
+                    publish.topic.len(),
+                )?;
+                insert = Some((alias, Bytes::copy_from_slice(&publish.topic)));
+            }
+        }
+        if id == 0 || publish.topic.is_empty() || std::str::from_utf8(&publish.topic).is_err() {
+            return Err(StateError::WrongPacket);
+        }
+        if self.incoming_inflight() >= self.receive_maximum {
+            return Err(StateError::InvalidState);
+        }
+        let acknowledgement = if self.manual_acks {
+            None
+        } else if publish.qos == QoS::AtLeastOnce {
+            Some(Packet::PubAck(PubAck::new(publish.pkid, None)))
+        } else {
+            Some(Packet::PubRec(PubRec::new(publish.pkid, None)))
+        };
+        Ok(Some(IncomingPublish {
+            id: publish.pkid,
+            qos: publish.qos,
+            alias: insert,
+            acknowledgement,
+        }))
+    }
+
+    /// Finish fit against current shared backing and reserve the native state
+    /// through a synchronous acceptance, with no state change on refusal.
+    pub fn prepare_publish_commit(
+        &mut self,
+        prepared: IncomingPublish,
+    ) -> Result<PublishCommit<'_>, StateError> {
+        if let Some((alias, topic)) = &prepared.alias {
+            self.fit_retained(
+                self.topic_alises.get(alias).map_or(0, Bytes::len),
+                topic.len(),
+            )?;
+        }
+        let token = if matches!(prepared.acknowledgement, Some(Packet::PubAck(_)))
+            || (self.defer_write_completion && prepared.acknowledgement.is_some())
+        {
+            Some(
+                self.next_completion
+                    .checked_add(65536)
+                    .ok_or(StateError::InvalidState)?
+                    | u64::from(prepared.id),
+            )
+        } else {
+            None
+        };
+        Ok(PublishCommit {
+            state: self,
+            prepared,
+            token,
+        })
+    }
+
     /// Results in a publish notification in all the QoS cases. Replys with an ack
     /// in case of QoS1 and Replys rec in case of QoS while also storing the message
     fn handle_incoming_publish(
         &mut self,
         publish: &mut Publish,
     ) -> Result<Option<Packet>, StateError> {
+        if let Some(prepared) = self.prepare_incoming_publish(publish)? {
+            return Ok(self.prepare_publish_commit(prepared)?.accepted());
+        }
         let id = publish.pkid as usize;
         let alias = publish.properties.as_ref().and_then(|p| p.topic_alias);
         if let Some(alias) = alias {
@@ -1598,6 +1776,27 @@ mod test {
             })
         ));
         assert_eq!(mqtt.outgoing_unsub.get(&3), Some(&2));
+    }
+
+    #[test]
+    fn new_publication_is_only_in_native_custody_after_acceptance() {
+        let mut mqtt = build_mqttstate();
+        mqtt.manual_acks = true;
+        let mut publish = build_incoming_publish(QoS::ExactlyOnce, 7);
+        let staged = mqtt
+            .prepare_incoming_publish(&mut publish)
+            .unwrap()
+            .unwrap();
+        assert!(!mqtt.incoming_pub.contains(7));
+        assert!(!mqtt.incoming_rec.contains(7));
+        drop(staged);
+        let staged = mqtt
+            .prepare_incoming_publish(&mut publish)
+            .unwrap()
+            .unwrap();
+        mqtt.prepare_publish_commit(staged).unwrap().accepted();
+        assert!(mqtt.incoming_pub.contains(7));
+        assert!(mqtt.incoming_rec.contains(7));
     }
 
     fn build_mqttstate() -> MqttState {
