@@ -243,10 +243,6 @@ impl MqttState {
     }
 
     /// Resume the same broker session without losing QoS packet identities.
-    /// The caller must verify CONNACK Session Present before invoking this.
-    /// These are protocol retransmissions, not new application publications.
-    /// SUBSCRIBE/UNSUBSCRIBE results interrupted by the old transport are unknown;
-    /// their identifiers are returned and released without replaying operations.
     /// Track whether a controlled writer may have transmitted a publication.
     /// A cancelled request that never entered the writer must not be replayed.
     pub fn track_publish_transmission(&mut self, id: u16, flag: RuntimeArc<RuntimeAtomicBool>) {
@@ -302,15 +298,16 @@ impl MqttState {
         ids.sort_by_key(|id| self.release_order[*id as usize]);
         ids
     }
-    pub fn resume_session(&mut self) -> (Vec<Packet>, Vec<u16>) {
+    /// Resume a session the caller confirmed with CONNACK Session Present.
+    /// Retire old subscription correlation and return the publication replay
+    /// in its protocol order.
+    pub fn resume_session(&mut self) -> Vec<Packet> {
         self.discard_unsent_publications();
         self.await_pingresp = false;
         self.collision_ping_count = 0;
         self.last_incoming = Instant::now();
         self.last_outgoing = Instant::now();
         self.events.clear();
-        let mut interrupted: Vec<_> = self.outgoing_sub.keys().copied().collect();
-        interrupted.extend(self.outgoing_unsub.ones().map(|id| id as u16));
         self.outgoing_sub.clear();
         self.outgoing_unsub.clear();
         let mut packets = Vec::new();
@@ -322,7 +319,7 @@ impl MqttState {
         for id in self.ordered_releases() {
             packets.push(Packet::PubRel(PubRel::new(id)));
         }
-        (packets, interrupted)
+        packets
     }
 
     pub fn inflight(&self) -> u16 {
@@ -1363,8 +1360,7 @@ mod runtime_resume_tests {
         state
             .handle_incoming_packet(Packet::Publish(incoming.clone()))
             .unwrap();
-        let (packets, interrupted) = state.resume_session();
-        assert!(interrupted.is_empty());
+        let packets = state.resume_session();
         let resumed = match &packets[0] {
             Packet::Publish(value) => value,
             _ => panic!(),
@@ -1400,7 +1396,7 @@ mod recovery_order_tests {
                 .handle_outgoing_packet(Request::Publish(publication))
                 .unwrap();
         }
-        let (packets, _) = state.resume_session();
+        let packets = state.resume_session();
         assert_eq!(
             packets
                 .iter()
@@ -1414,7 +1410,7 @@ mod recovery_order_tests {
         for id in [5, 9, 1] {
             state.handle_incoming_pubrec(&PubRec::new(id)).unwrap();
         }
-        let (packets, _) = state.resume_session();
+        let packets = state.resume_session();
         assert_eq!(
             packets
                 .iter()
@@ -1444,7 +1440,7 @@ mod publication_retirement_tests {
                 RuntimeArc::new(RuntimeAtomicBool::new(transmitted)),
             );
         }
-        let (replayed, _) = state.resume_session();
+        let replayed = state.resume_session();
         assert!(matches!(&replayed[..], [Packet::Publish(p)] if p.pkid == 2 && p.dup));
         state
     }
@@ -1463,7 +1459,8 @@ mod publication_retirement_tests {
         assert_eq!(ids, vec![1]);
         assert_eq!(state.inflight(), 1);
         assert!(state.take_publication_retirements().is_empty());
-        let (_, _) = state.resume_session();
+        let replayed = state.resume_session();
+        assert!(matches!(&replayed[..], [Packet::Publish(p)] if p.pkid == 2 && p.dup));
         assert!(state.take_publication_retirements().is_empty());
         state
             .handle_incoming_packet(Packet::PubAck(PubAck::new(2)))

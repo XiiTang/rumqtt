@@ -233,3 +233,13 @@ fn retained_limit_refuses_before_publish_or_subscription_and_releases_on_ack() {
         Some(Packet::Subscribe(Subscribe { pkid: 2, .. }))
     ));
 }
+
+#[test]
+fn resume_retires_subscription_correlations() {
+    let mut state = MqttState::new(4, false);
+    state.handle_outgoing_packet(Request::Subscribe(Subscribe::new("fixture", QoS::AtMostOnce))).unwrap();
+    state.handle_outgoing_packet(Request::Unsubscribe(Unsubscribe::new("fixture"))).unwrap();
+    assert!(state.pending());
+    assert!(state.resume_session().is_empty());
+    assert!(!state.pending());
+}

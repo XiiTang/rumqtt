@@ -256,3 +256,22 @@ Regression coverage in `runtime_state` and `runtime_v5_state` exercises
 publication and subscription refusal, room released by acknowledgements,
 canonical alias-only replay, alias replacement and deferred ACK admission
 without changing the manual acknowledgement's identity.
+
+## Explicit session resume and subscription correlation
+
+Upstream rumqttc 0.25.1's v4 and v5 EventLoop call `clean` after a network
+failure, moving outstanding publications into the reconnect queue and clearing
+incoming QoS 2 state. A CONNACK without Session Present discards the pending
+queue. Boundless supplies its own transport and calls `resume_session` only
+for accepted protocol recovery or staging inherited QoS 2 releases. This keeps
+the publication replay order and the inbound QoS checkpoint on a same-session
+resume. MQTT 5 rebuilds its transport-specific acknowledgement tokens and
+propagates any failure before the state is reused. Both versions clear
+subscription correlation on reset. Their operation answers belong to their
+original exchanges, so the reset returns only replay material in v4 and a
+fallible unit result in v5.
+
+Boundless callers: `src/protocols/{mqtt,mqtt5}/{state,resume}.rs` and initial
+QoS 2 inheritance in MQTT 5. Fork regressions cover subscription retirement
+in both runtime state suites, publication retirement and replay ordering,
+and `pending_puback_is_rebuilt_and_old_transport_receipt_cannot_complete_it`.

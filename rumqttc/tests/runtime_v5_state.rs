@@ -425,3 +425,14 @@ fn retained_limit_refuses_deferred_ack_without_spending_its_identity() {
         Some(Packet::PubRec(_))
     ));
 }
+
+#[test]
+fn resume_retires_subscription_correlations() {
+    let mut state = state(false);
+    state.handle_outgoing_packet(Request::Subscribe(Subscribe::new(Filter::new("fixture", QoS::AtMostOnce), None))).unwrap();
+    state.handle_outgoing_packet(Request::Unsubscribe(Unsubscribe::new("fixture", None))).unwrap();
+    assert!(state.pending());
+    state.resume_session().unwrap();
+    assert!(state.next_resumed_packet().is_none());
+    assert!(!state.pending());
+}

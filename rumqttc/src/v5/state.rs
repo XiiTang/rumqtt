@@ -451,7 +451,7 @@ impl MqttState {
         ids.sort_by_key(|id| self.release_order[*id as usize]);
         ids
     }
-    pub fn resume_session(&mut self) -> Result<Vec<u16>, StateError> {
+    pub fn resume_session(&mut self) -> Result<(), StateError> {
         self.discard_unsent_publications();
         self.outgoing_expiry_started.retain(|id, _| {
             self.outgoing_pub
@@ -491,15 +491,9 @@ impl MqttState {
                 self.resume_acks.push_back(id);
             }
         }
-        let interrupted = self
-            .outgoing_sub
-            .keys()
-            .chain(self.outgoing_unsub.keys())
-            .copied()
-            .collect();
         self.outgoing_sub.clear();
         self.outgoing_unsub.clear();
-        Ok(interrupted)
+        Ok(())
     }
     pub fn has_resumed_packet(&self) -> bool {
         !self.resume_acks.is_empty()
