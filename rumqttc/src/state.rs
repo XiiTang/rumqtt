@@ -163,7 +163,13 @@ impl MqttState {
         &mut self,
         packet: Incoming,
     ) -> Result<Option<Packet>, StateError> {
-        self.events.push_back(Event::Incoming(packet.clone()));
+        // A QoS 2 publish whose packet id is still awaiting PUBREL is a retransmission.
+        // Reply with PUBREC again but don't deliver it twice (MQTT 3.1.1 §4.3.3)
+        let duplicate = matches!(&packet, Incoming::Publish(publish)
+            if publish.qos == QoS::ExactlyOnce && self.incoming_pub.contains(publish.pkid as usize));
+        if !duplicate {
+            self.events.push_back(Event::Incoming(packet.clone()));
+        }
 
         let outgoing = match &packet {
             Incoming::PingResp => self.handle_incoming_pingresp()?,
@@ -754,6 +760,39 @@ mod test {
             Packet::PubComp(pubcomp) => assert_eq!(pubcomp.pkid, 1),
             packet => panic!("Invalid network request: {:?}", packet),
         }
+    }
+
+    #[test]
+    fn retransmitted_qos2_publish_should_be_acked_but_not_delivered_again() {
+        let mut mqtt = build_mqttstate();
+        let publish = build_incoming_publish(QoS::ExactlyOnce, 1);
+        let mut duplicate = publish.clone();
+        duplicate.dup = true;
+
+        for publish in [publish.clone(), duplicate] {
+            match mqtt
+                .handle_incoming_packet(Incoming::Publish(publish))
+                .unwrap()
+            {
+                Some(Packet::PubRec(pubrec)) => assert_eq!(pubrec.pkid, 1),
+                packet => panic!("Invalid network request: {:?}", packet),
+            }
+        }
+
+        let delivered = |mqtt: &MqttState| {
+            mqtt.events
+                .iter()
+                .filter(|event| matches!(event, Event::Incoming(Incoming::Publish(_))))
+                .count()
+        };
+        assert_eq!(delivered(&mqtt), 1);
+
+        // After PUBREL the packet identifier is free and may carry a new message
+        mqtt.handle_incoming_packet(Incoming::PubRel(PubRel::new(1)))
+            .unwrap();
+        mqtt.handle_incoming_packet(Incoming::Publish(publish))
+            .unwrap();
+        assert_eq!(delivered(&mqtt), 2);
     }
 
     #[test]

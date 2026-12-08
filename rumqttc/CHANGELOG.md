@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed 
+* Don't deliver a retransmitted QoS 2 publish again while its packet id awaits `PubRel` (MQTT §4.3.3).
 ### Security
 
 
