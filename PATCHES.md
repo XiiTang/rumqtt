@@ -75,8 +75,8 @@ both editions and for MQTT 5 UNSUBACK. Boundless maps the distinction in
 
 `MqttState::initial_memory_bound` exposes a conservative allocation bound before
 constructing state or opening a transport. Boundary tests compare it with actual
-retained allocations. The Runtime owns the corresponding reservation throughout
-the state lifetime and rejects insufficient budgets before network dispatch.
+retained allocations. Boundless limits variable retained data separately.
+It does not reserve this estimate against the Command before dispatch.
 
 `FixedHeader::parse` exposes the existing MQTT 5 header validation and its length
 fields so transport framing does not duplicate packet flag and QoS rules.
