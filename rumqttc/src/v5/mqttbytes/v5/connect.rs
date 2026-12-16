@@ -336,7 +336,7 @@ impl ConnectProperties {
             + self.user_properties.len()
             + usize::from(self.authentication_method.is_some())
             + usize::from(self.authentication_data.is_some());
-        if count > 1024 {
+        if count > super::ordered::MAX_CONNECT_PROPERTIES {
             return Err(Error::MalformedPacket);
         }
         let mut values = Vec::with_capacity(count);
@@ -703,6 +703,44 @@ mod test {
     use super::*;
     use bytes::BytesMut;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn ordered_connect_has_room_for_defaults_and_authentication() {
+        use super::super::{Packet, PropertyOrder};
+
+        for users in [1024, 1025] {
+            let mut props = ConnectProperties::new();
+            props.user_properties = vec![("key".into(), "value".into()); users];
+            props.receive_maximum = Some(1024);
+            props.max_packet_size = Some(65536);
+            props.authentication_method = Some("method".into());
+            props.authentication_data = Some(vec![1].into());
+            let packet = Packet::Connect(
+                Connect {
+                    keep_alive: 5,
+                    client_id: "client".into(),
+                    clean_start: true,
+                    properties: Some(props),
+                },
+                None,
+                None,
+            );
+            let mut order = PropertyOrder {
+                packet: vec![38; users],
+                will: vec![],
+            };
+            order.packet.extend([33, 39, 21, 22]);
+            let mut bytes = BytesMut::new();
+            let result = packet.write_with_property_order(&mut bytes, None, &order);
+            if users == 1024 {
+                assert_eq!(result.unwrap(), packet.size());
+                assert_eq!(bytes.len(), packet.size());
+            } else {
+                assert!(matches!(result, Err(Error::MalformedPacket)));
+                assert!(bytes.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn length_calculation() {

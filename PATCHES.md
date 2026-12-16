@@ -275,3 +275,13 @@ Boundless callers: `src/protocols/{mqtt,mqtt5}/{state,resume}.rs` and initial
 QoS 2 inheritance in MQTT 5. Fork regressions cover subscription retirement
 in both runtime state suites, publication retirement and replay ordering,
 and `pending_puback_is_rebuilt_and_old_transport_receipt_cannot_complete_it`.
+
+## CONNECT property capacity
+
+Boundless mqtt5/command.rs can append Receive Maximum, Maximum Packet Size,
+Authentication Method and Authentication Data to 1,024 input properties.
+The ordered encoder used by mqtt5/library.rs previously refused the expanded
+list. Upstream 0.25.1 has no caller-ordered writer. Keep the typed writers'
+bounds and allow 1,028 entries for CONNECT alone. The decoder is unchanged.
+`ordered_connect_has_room_for_defaults_and_authentication` checks that limit
+and refusal without partial output one entry above it.

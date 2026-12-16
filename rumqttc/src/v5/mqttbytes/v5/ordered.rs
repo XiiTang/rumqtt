@@ -2,6 +2,10 @@
 use super::{len_len, write_mqtt_bytes, write_mqtt_string, write_remaining_length, Error};
 use bytes::{BufMut, BytesMut};
 
+// CONNECT can add two negotiated limits and two authentication fields
+// to the caller's 1,024 properties. Other writers bound their own counts.
+pub(super) const MAX_CONNECT_PROPERTIES: usize = 1024 + 4;
+
 pub(super) enum Property<'a> {
     Byte(u8),
     Short(u16),
@@ -54,7 +58,7 @@ pub(super) fn write_properties(
     values: Vec<(u8, Property<'_>)>,
     order: Option<&[u8]>,
 ) -> Result<(), Error> {
-    if values.len() > 1024 {
+    if values.len() > MAX_CONNECT_PROPERTIES {
         return Err(Error::MalformedPacket);
     }
     let length = values
@@ -65,7 +69,7 @@ pub(super) fn write_properties(
         if order.len() != values.len() {
             return Err(Error::MalformedPacket);
         }
-        let mut used = [false; 1024];
+        let mut used = [false; MAX_CONNECT_PROPERTIES];
         for id in order {
             let index = values
                 .iter()

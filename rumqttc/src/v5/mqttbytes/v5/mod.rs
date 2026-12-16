@@ -214,9 +214,6 @@ impl Packet {
         max_size: Option<u32>,
         order: &PropertyOrder,
     ) -> Result<usize, Error> {
-        if order.packet.len() > 1024 || order.will.len() > 1024 {
-            return Err(Error::MalformedPacket);
-        }
         let (has_packet, has_will) = match self {
             Self::Connect(p, w, _) => (
                 p.properties.is_some(),
