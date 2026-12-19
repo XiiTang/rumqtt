@@ -309,7 +309,7 @@ fn resume_preserves_alias_target_after_reassignment_and_respects_new_window() {
 }
 
 #[test]
-fn expired_publication_is_not_replayed_after_resume() {
+fn zero_expiry_still_requires_puback_after_resume() {
     let mut s = state(false);
     s.handle_outgoing_packet(Request::Publish(Publish::new(
         "expired",
@@ -322,6 +322,14 @@ fn expired_publication_is_not_replayed_after_resume() {
     )))
     .unwrap();
     s.resume_session().unwrap();
+    let Some(Packet::Publish(p)) = s.next_resumed_packet() else {
+        panic!("missing replay")
+    };
+    assert!(p.dup);
+    assert_eq!(p.properties.unwrap().message_expiry_interval, Some(0));
+    assert_eq!(s.inflight(), 1);
+    s.handle_incoming_packet(&mut Packet::PubAck(PubAck::new(p.pkid, None)))
+        .unwrap();
     assert!(s.next_resumed_packet().is_none());
     assert!(!s.pending());
 }

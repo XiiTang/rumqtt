@@ -1,5 +1,5 @@
+use crate::PublicationRetirement;
 use crate::{Event, Incoming, Outgoing, Request};
-use crate::{PublicationRetirement, PublicationRetirementReason};
 use std::sync::{
     atomic::{AtomicBool as RuntimeAtomicBool, Ordering as RuntimeOrdering},
     Arc as RuntimeArc,
@@ -249,8 +249,7 @@ impl MqttState {
         self.transmission_flags.insert(id, flag);
     }
     /// Drains passive removal observations without changing native exchange state.
-    /// Drain after `resume_session` and every `next_resumed_packet` call (where
-    /// available), including a call returning None. Peer ACKs are not retirements.
+    /// Drain after `resume_session`, including on error. Peer ACKs are not retirements.
     pub fn take_publication_retirements(&mut self) -> Vec<PublicationRetirement> {
         std::mem::take(&mut self.publication_retirements)
     }
@@ -268,10 +267,8 @@ impl MqttState {
                 .is_some()
             {
                 self.inflight -= 1;
-                self.publication_retirements.push(PublicationRetirement {
-                    packet_id: id,
-                    reason: PublicationRetirementReason::NotTransmitted,
-                });
+                self.publication_retirements
+                    .push(PublicationRetirement { packet_id: id });
             }
             self.transmission_flags.remove(&id);
         }
@@ -1448,13 +1445,7 @@ mod publication_retirement_tests {
     fn resume_reports_only_removed_unsent_publications_once() {
         let mut state = unsent_fixture();
         let facts = state.take_publication_retirements();
-        let mut ids: Vec<_> = facts
-            .iter()
-            .map(|fact| {
-                assert_eq!(fact.reason, PublicationRetirementReason::NotTransmitted);
-                fact.packet_id
-            })
-            .collect();
+        let mut ids: Vec<_> = facts.iter().map(|fact| fact.packet_id).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![1]);
         assert_eq!(state.inflight(), 1);

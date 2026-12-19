@@ -4,7 +4,7 @@ use super::mqttbytes::v5::{
     SubscribeReasonCode, UnsubAck, Unsubscribe,
 };
 use super::mqttbytes::{self, Error as MqttError, QoS};
-use crate::{PublicationRetirement, PublicationRetirementReason};
+use crate::PublicationRetirement;
 use std::sync::{
     atomic::{AtomicBool as RuntimeAtomicBool, Ordering as RuntimeOrdering},
     Arc as RuntimeArc,
@@ -407,8 +407,7 @@ impl MqttState {
         self.transmission_flags.insert(id, flag);
     }
     /// Drains passive removal observations without changing native exchange state.
-    /// Drain after `resume_session` and every `next_resumed_packet` call (where
-    /// available), including a call returning None. Peer ACKs are not retirements.
+    /// Drain after `resume_session`, including on error. Peer ACKs are not retirements.
     pub fn take_publication_retirements(&mut self) -> Vec<PublicationRetirement> {
         std::mem::take(&mut self.publication_retirements)
     }
@@ -426,10 +425,8 @@ impl MqttState {
                 .is_some()
             {
                 self.inflight -= 1;
-                self.publication_retirements.push(PublicationRetirement {
-                    packet_id: id,
-                    reason: PublicationRetirementReason::NotTransmitted,
-                });
+                self.publication_retirements
+                    .push(PublicationRetirement { packet_id: id });
             }
             self.transmission_flags.remove(&id);
         }
@@ -531,18 +528,7 @@ impl MqttState {
                         .get(&id)
                         .map(|t| t.elapsed().as_secs())
                         .unwrap_or(0);
-                    if elapsed >= u64::from(*expiry) && publish.qos != QoS::ExactlyOnce {
-                        self.outgoing_pub[id as usize] = None;
-                        self.outgoing_expiry_started.remove(&id);
-                        self.inflight -= 1;
-                        self.publication_retirements.push(PublicationRetirement {
-                            packet_id: id,
-                            reason: PublicationRetirementReason::MessageExpired {
-                                expiry_interval_seconds: *expiry,
-                            },
-                        });
-                        continue;
-                    }
+                    // MQTT 5 §4.4 still requires retransmission at zero remaining lifetime.
                     *expiry = expiry.saturating_sub(elapsed.min(u64::from(u32::MAX)) as u32);
                 }
             }
@@ -2429,13 +2415,7 @@ mod publication_retirement_tests {
     fn resume_reports_only_removed_unsent_publications_once() {
         let mut state = unsent_fixture();
         let facts = state.take_publication_retirements();
-        let mut ids: Vec<_> = facts
-            .iter()
-            .map(|fact| {
-                assert_eq!(fact.reason, PublicationRetirementReason::NotTransmitted);
-                fact.packet_id
-            })
-            .collect();
+        let mut ids: Vec<_> = facts.iter().map(|fact| fact.packet_id).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 3]);
         assert_eq!(state.inflight(), 1);
@@ -2482,48 +2462,46 @@ mod publication_retirement_tests {
             state.track_publish_transmission(id, RuntimeArc::new(RuntimeAtomicBool::new(true)));
         }
         state
-            .outgoing_expiry_started
-            .insert(1, Instant::now() - std::time::Duration::from_secs(3));
-        state.resume_session().unwrap();
-        assert!(state.take_publication_retirements().is_empty());
-        state
     }
-    fn assert_expiry(state: &mut MqttState) {
-        assert_eq!(
-            state.take_publication_retirements(),
-            vec![PublicationRetirement {
-                packet_id: 1,
-                reason: PublicationRetirementReason::MessageExpired {
-                    expiry_interval_seconds: 2
+
+    #[test]
+    fn qos1_replay_ages_only_the_clone_and_keeps_its_slot_until_puback() {
+        for sibling in [false, true] {
+            let mut state = expired_fixture(sibling);
+            let count = state.inflight();
+            let canonical = state.outgoing_pub[1].clone().unwrap();
+            for elapsed in [0, 3, 4] {
+                let started = Instant::now() - std::time::Duration::from_secs(elapsed);
+                state.outgoing_expiry_started.insert(1, started);
+                state.resume_session().unwrap();
+                let mut expected = canonical.clone();
+                expected.dup = true;
+                expected
+                    .properties
+                    .as_mut()
+                    .unwrap()
+                    .message_expiry_interval = Some(if elapsed == 0 { 2 } else { 0 });
+                assert_eq!(state.next_resumed_packet(), Some(Packet::Publish(expected)));
+                assert_eq!(state.outgoing_expiry_started[&1], started);
+                assert_eq!(state.outgoing_pub[1].as_ref(), Some(&canonical));
+                if sibling {
+                    assert!(
+                        matches!(state.next_resumed_packet(),Some(Packet::Publish(p)) if p.pkid==2 && p.dup)
+                    );
                 }
-            }]
-        );
-        assert!(state.outgoing_pub[1].is_none());
-        assert!(state.take_publication_retirements().is_empty());
-        state.resume_session().unwrap();
-        assert!(state.take_publication_retirements().is_empty());
-    }
-    #[test]
-    fn expired_qos1_retirement_precedes_the_next_replayed_packet() {
-        let mut state = expired_fixture(true);
-        assert!(
-            matches!(state.next_resumed_packet(), Some(Packet::Publish(p)) if p.pkid == 2 && p.dup)
-        );
-        assert_eq!(state.inflight(), 1);
-        assert_expiry(&mut state);
-        state.handle_incoming_pubrec(&PubRec::new(2, None)).unwrap();
-        state
-            .handle_incoming_pubcomp(&PubComp::new(2, None))
-            .unwrap();
-        assert!(state.take_publication_retirements().is_empty());
-    }
-    #[test]
-    fn expired_qos1_retirement_is_available_when_replay_returns_none() {
-        let mut state = expired_fixture(false);
-        assert!(state.next_resumed_packet().is_none());
-        assert_eq!(state.inflight(), 0);
-        assert_expiry(&mut state);
-        assert!(state.next_resumed_packet().is_none());
-        assert!(state.take_publication_retirements().is_empty());
+                assert!(state.next_resumed_packet().is_none());
+                assert!(state.take_publication_retirements().is_empty());
+                assert_eq!(state.inflight(), count);
+            }
+            state.handle_incoming_puback(&PubAck::new(1, None)).unwrap();
+            assert_eq!(state.inflight(), count - 1);
+            if sibling {
+                state.handle_incoming_pubrec(&PubRec::new(2, None)).unwrap();
+                state
+                    .handle_incoming_pubcomp(&PubComp::new(2, None))
+                    .unwrap();
+            }
+            assert_eq!(state.inflight(), 0);
+        }
     }
 }
