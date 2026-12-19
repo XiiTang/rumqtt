@@ -285,3 +285,19 @@ list. Upstream 0.25.1 has no caller-ordered writer. Keep the typed writers'
 bounds and allow 1,028 entries for CONNECT alone. The decoder is unchanged.
 `ordered_connect_has_room_for_defaults_and_authentication` checks that limit
 and refusal without partial output one entry above it.
+
+## MQTT 5 Receive Maximum across transport replacement
+
+Boundless src/protocols/mqtt5/state.rs serializes fresh PUBLISH preparation,
+observation append and acceptance. Its resume path retains session decisions.
+Upstream 0.25.1 clean has no such continuation or physical reply receipts.
+Counting retained IDs here rejected legal new traffic and let retransmissions
+skip the new limit. Charge each ID once per transport at acceptance, including
+DUP, and refuse excess with InvalidState before changing state. Only a matching
+terminal write clears that ID. The fourth fixed bitmap is in both memory bounds.
+This changes neither outbound retry nor cancellation, timeout or close.
+
+The library recovery tests probe the first DUP separately after a written
+PUBREC and during stored PUBREC or PUBACK replay, plus undecided duplicates,
+dropped append, stale receipts, refusal, ID reuse and a delayed old PUBCOMP.
+runtime_v5_state covers synchronous completion, retained limits and initial fit.

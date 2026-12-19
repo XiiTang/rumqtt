@@ -429,10 +429,32 @@ fn retained_limit_refuses_deferred_ack_without_spending_its_identity() {
 #[test]
 fn resume_retires_subscription_correlations() {
     let mut state = state(false);
-    state.handle_outgoing_packet(Request::Subscribe(Subscribe::new(Filter::new("fixture", QoS::AtMostOnce), None))).unwrap();
-    state.handle_outgoing_packet(Request::Unsubscribe(Unsubscribe::new("fixture", None))).unwrap();
+    state
+        .handle_outgoing_packet(Request::Subscribe(Subscribe::new(
+            Filter::new("fixture", QoS::AtMostOnce),
+            None,
+        )))
+        .unwrap();
+    state
+        .handle_outgoing_packet(Request::Unsubscribe(Unsubscribe::new("fixture", None)))
+        .unwrap();
     assert!(state.pending());
     state.resume_session().unwrap();
     assert!(state.next_resumed_packet().is_none());
     assert!(!state.pending());
+}
+
+#[test]
+fn synchronous_puback_releases_credit_before_the_next_publish() {
+    let mut s = MqttState::new(4, false);
+    s.configure_receive(1, 0, 100, false).unwrap();
+    for id in [u16::MAX, 1, u16::MAX] {
+        let mut p = publish(QoS::AtLeastOnce, id, false);
+        let prepared = s.prepare_incoming_publish(&mut p).unwrap().unwrap();
+        assert_eq!(
+            s.prepare_publish_commit(prepared).unwrap().accepted(),
+            Some(Packet::PubAck(PubAck::new(id, None)))
+        );
+        assert_eq!(s.incoming_inflight(), 0);
+    }
 }

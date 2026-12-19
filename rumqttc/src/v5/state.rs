@@ -130,6 +130,7 @@ impl PublishCommit<'_> {
         if let Some((alias, topic)) = prepared.alias {
             state.topic_alises.insert(alias, topic);
         }
+        state.received_on_transport.insert(id);
         match prepared.qos {
             QoS::AtLeastOnce => {
                 state.incoming_ack.insert(id);
@@ -221,6 +222,8 @@ pub struct MqttState {
     pub(crate) max_outgoing_inflight: u16,
     /// Upper limit on the maximum number of allowed inflight QoS1 & QoS2 requests
     max_outgoing_inflight_upper_limit: u16,
+    // Session membership survives reconnect. Receive Maximum starts anew.
+    received_on_transport: FixedBitSet,
     incoming_ack: FixedBitSet,
     incoming_rec: FixedBitSet,
     incoming_done: HashMap<usize, u64>,
@@ -333,6 +336,7 @@ impl MqttState {
             broker_topic_alias_max: 0,
             max_outgoing_inflight: max_inflight,
             max_outgoing_inflight_upper_limit: max_inflight,
+            received_on_transport: FixedBitSet::with_capacity(65536),
             incoming_ack: FixedBitSet::with_capacity(65536),
             incoming_rec: FixedBitSet::with_capacity(65536),
             incoming_done: HashMap::new(),
@@ -373,6 +377,7 @@ impl MqttState {
         self.outgoing_rel.clear();
 
         // remove packed ids of incoming qos2 publishes
+        self.received_on_transport.clear();
         self.incoming_pub.clear();
         self.incoming_ack.clear();
         self.incoming_rec.clear();
@@ -452,6 +457,7 @@ impl MqttState {
         ids
     }
     pub fn resume_session(&mut self) -> Result<(), StateError> {
+        self.received_on_transport.clear();
         self.discard_unsent_publications();
         self.outgoing_expiry_started.retain(|id, _| {
             self.outgoing_pub
@@ -760,9 +766,7 @@ impl MqttState {
         if id == 0 || publish.topic.is_empty() || std::str::from_utf8(&publish.topic).is_err() {
             return Err(StateError::WrongPacket);
         }
-        if self.incoming_inflight() >= self.receive_maximum {
-            return Err(StateError::InvalidState);
-        }
+        self.check_receive_credit(id)?;
         let acknowledgement = if self.manual_acks {
             None
         } else if publish.qos == QoS::AtLeastOnce {
@@ -809,6 +813,15 @@ impl MqttState {
         })
     }
 
+    fn check_receive_credit(&self, id: usize) -> Result<(), StateError> {
+        if !self.received_on_transport.contains(id)
+            && self.received_on_transport.count_ones(..) >= self.receive_maximum
+        {
+            return Err(StateError::InvalidState);
+        }
+        Ok(())
+    }
+
     /// Results in a publish notification in all the QoS cases. Replys with an ack
     /// in case of QoS1 and Replys rec in case of QoS while also storing the message
     fn handle_incoming_publish(
@@ -819,6 +832,9 @@ impl MqttState {
             return Ok(self.prepare_publish_commit(prepared)?.accepted());
         }
         let id = publish.pkid as usize;
+        if publish.qos != QoS::AtMostOnce {
+            self.check_receive_credit(id)?;
+        }
         let alias = publish.properties.as_ref().and_then(|p| p.topic_alias);
         if let Some(alias) = alias {
             if alias == 0 || alias > self.receive_alias_maximum {
@@ -855,16 +871,13 @@ impl MqttState {
         if id == 0 {
             return Err(StateError::WrongPacket);
         }
-        let known = self.incoming_pub.contains(id) || self.incoming_ack.contains(id);
-        if !known && self.incoming_inflight() >= self.receive_maximum {
-            return Err(StateError::InvalidState);
-        }
         if let Some(packet) = self.completing_packets.get(&id).filter(|_| publish.dup) {
             let consistent = matches!(
                 (publish.qos, packet),
                 (QoS::AtLeastOnce, Packet::PubAck(_)) | (QoS::ExactlyOnce, Packet::PubRec(_))
             );
             if consistent {
+                self.received_on_transport.insert(id);
                 return Ok(Some(packet.clone()));
             }
             return Err(StateError::WrongPacket);
@@ -877,6 +890,7 @@ impl MqttState {
                 {
                     return Err(StateError::WrongPacket);
                 }
+                self.received_on_transport.insert(id);
                 self.incoming_ack.insert(id);
                 if !self.manual_acks && !self.incoming_done.contains_key(&id) {
                     return self.outgoing_puback(PubAck::new(publish.pkid, None));
@@ -891,11 +905,13 @@ impl MqttState {
                     if !publish.dup || self.incoming_done.contains_key(&id) {
                         return Err(StateError::WrongPacket);
                     }
+                    self.received_on_transport.insert(id);
                     if self.incoming_rec.contains(id) {
                         return Ok(None);
                     }
                     return self.outgoing_pubrec(PubRec::new(publish.pkid, None));
                 }
+                self.received_on_transport.insert(id);
                 self.incoming_pub.insert(id);
                 self.incoming_rec.insert(id);
                 if !self.manual_acks {
@@ -1391,7 +1407,7 @@ impl MqttState {
             + slots * (std::mem::size_of::<Option<Publish>>() + 2 * std::mem::size_of::<u64>())
             + (slots + 7) / 8
             + 256
-            + 3 * (8192 + 64)
+            + 4 * (8192 + 64)
             + 100 * std::mem::size_of::<Event>()
     }
     pub fn pending(&self) -> bool {
@@ -1425,6 +1441,7 @@ impl MqttState {
                 .sum::<usize>()
             + [
                 &self.outgoing_rel,
+                &self.received_on_transport,
                 &self.incoming_pub,
                 &self.incoming_ack,
                 &self.incoming_rec,
@@ -1673,6 +1690,7 @@ impl MqttState {
             self.completing_packets.remove(&id);
             if self.incoming_done.get(&id) == Some(&token) {
                 self.incoming_done.remove(&id);
+                self.received_on_transport.set(id, false);
                 self.incoming_ack.set(id, false);
                 self.incoming_pub.set(id, false);
                 self.incoming_rec.set(id, false);
@@ -2104,6 +2122,181 @@ mod test {
 #[cfg(test)]
 mod recovery_correctness_tests {
     use super::*;
+    use crate::v5::mqttbytes::v5::{PubRecProperties, PubRecReason};
+
+    fn inbound(id: u16, qos: QoS) -> Publish {
+        let mut p = Publish::new("in", qos, "body", None);
+        p.pkid = id;
+        p
+    }
+    fn window(maximum: u16) -> MqttState {
+        let mut s = MqttState::new(10, true);
+        s.configure_receive(maximum, 1, 100, true).unwrap();
+        s
+    }
+    fn blocked(s: &mut MqttState, id: u16) {
+        let mut p = inbound(id, QoS::AtLeastOnce);
+        let before = s.incoming_inflight();
+        assert!(matches!(
+            s.prepare_incoming_publish(&mut p),
+            Err(StateError::InvalidState)
+        ));
+        assert!(matches!(
+            s.handle_incoming_publish(&mut p),
+            Err(StateError::InvalidState)
+        ));
+        assert_eq!(before, s.incoming_inflight());
+        assert!(!s.received_on_transport.contains(id as usize));
+    }
+    fn admit(s: &mut MqttState, id: u16) {
+        let mut p = inbound(id, QoS::AtLeastOnce);
+        let prepared = s.prepare_incoming_publish(&mut p).unwrap().unwrap();
+        s.prepare_publish_commit(prepared).unwrap().accepted();
+        assert!(s.incoming_ack.contains(id as usize));
+    }
+    fn complete(s: &mut MqttState, packet: &Packet) {
+        s.acknowledgement_written(s.completion_token(packet).unwrap());
+    }
+    #[test]
+    fn first_dup_charges_both_written_and_stored_replies() {
+        for (qos, written) in [
+            (QoS::ExactlyOnce, true),
+            (QoS::ExactlyOnce, false),
+            (QoS::AtLeastOnce, false),
+        ] {
+            for retransmit in [false, true] {
+                let mut s = window(1);
+                let mut a = inbound(7, qos);
+                s.handle_incoming_publish(&mut a).unwrap();
+                let reply = if qos == QoS::ExactlyOnce {
+                    s.outgoing_pubrec(PubRec::new(
+                        7,
+                        Some(PubRecProperties {
+                            reason_string: Some("stored".into()),
+                            user_properties: vec![],
+                        }),
+                    ))
+                    .unwrap()
+                    .unwrap()
+                } else {
+                    s.outgoing_puback(PubAck::new(7, None)).unwrap().unwrap()
+                };
+                let old = s.completion_token(&reply).unwrap();
+                if written {
+                    s.acknowledgement_written(old);
+                }
+                s.resume_session().unwrap();
+                let replay = s.next_resumed_packet();
+                assert_eq!(replay, (!written).then_some(reply.clone()));
+                let renewed = replay.as_ref().and_then(|p| s.completion_token(p));
+                if !retransmit {
+                    admit(&mut s, 8);
+                    continue;
+                }
+                a.dup = true;
+                let repeated = s.handle_incoming_publish(&mut a).unwrap().unwrap();
+                assert_eq!(
+                    repeated,
+                    if written {
+                        Packet::PubRec(PubRec::new(7, None))
+                    } else {
+                        reply
+                    }
+                );
+                let token = s.completion_token(&repeated).unwrap();
+                assert_ne!(old, token);
+                if !written {
+                    assert_eq!(renewed, Some(token));
+                }
+                blocked(&mut s, 8);
+                s.acknowledgement_written(old);
+                blocked(&mut s, 8);
+                s.acknowledgement_written(token);
+                if qos == QoS::ExactlyOnce {
+                    blocked(&mut s, 8);
+                    let comp = s
+                        .handle_incoming_pubrel(&PubRel::new(7, None))
+                        .unwrap()
+                        .unwrap();
+                    blocked(&mut s, 8);
+                    complete(&mut s, &comp);
+                }
+                admit(&mut s, 8);
+            }
+        }
+    }
+    #[test]
+    fn resumed_manual_duplicate_needs_exactly_one_slot() {
+        for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+            for maximum in [1, 2] {
+                let mut s = window(maximum);
+                let mut a = inbound(7, qos);
+                s.handle_incoming_publish(&mut a).unwrap();
+                s.resume_session().unwrap();
+                a.dup = true;
+                assert!(s.handle_incoming_publish(&mut a).unwrap().is_none());
+                if maximum == 1 {
+                    blocked(&mut s, 8);
+                }
+                assert!(s.handle_incoming_publish(&mut a).unwrap().is_none());
+                if maximum == 2 {
+                    admit(&mut s, 8);
+                    blocked(&mut s, 9);
+                }
+                s.resume_session().unwrap();
+                admit(&mut s, 10);
+                if maximum == 2 {
+                    admit(&mut s, 11);
+                }
+                assert!(matches!(
+                    s.handle_incoming_publish(&mut a),
+                    Err(StateError::InvalidState)
+                ));
+            }
+        }
+    }
+    #[test]
+    fn old_pubcomp_and_dropped_append_do_not_change_current_credit() {
+        let mut s = window(1);
+        let mut a = inbound(7, QoS::ExactlyOnce);
+        s.handle_incoming_publish(&mut a).unwrap();
+        let rec = s.outgoing_pubrec(PubRec::new(7, None)).unwrap().unwrap();
+        complete(&mut s, &rec);
+        s.resume_session().unwrap();
+        let comp = s
+            .handle_incoming_pubrel(&PubRel::new(7, None))
+            .unwrap()
+            .unwrap();
+        let prepared = s
+            .prepare_incoming_publish(&mut inbound(9, QoS::AtLeastOnce))
+            .unwrap()
+            .unwrap();
+        let _ = s.prepare_publish_commit(prepared).unwrap();
+        admit(&mut s, 8);
+        blocked(&mut s, 9);
+        complete(&mut s, &comp);
+        blocked(&mut s, 9);
+        let ack = s.outgoing_puback(PubAck::new(8, None)).unwrap().unwrap();
+        complete(&mut s, &ack);
+        admit(&mut s, 9);
+    }
+    #[test]
+    fn terminal_refusal_releases_only_the_current_exchange() {
+        let mut s = window(1);
+        s.handle_incoming_publish(&mut inbound(7, QoS::ExactlyOnce))
+            .unwrap();
+        let mut rec = PubRec::new(7, None);
+        rec.reason = PubRecReason::NotAuthorized;
+        let packet = s.outgoing_pubrec(rec).unwrap().unwrap();
+        let stale = s.completion_token(&packet).unwrap();
+        blocked(&mut s, 8);
+        complete(&mut s, &packet);
+        admit(&mut s, 7);
+        s.acknowledgement_written(stale);
+        blocked(&mut s, 8);
+        s.clean();
+        admit(&mut s, 8);
+    }
     #[test]
     fn pending_puback_is_rebuilt_and_old_transport_receipt_cannot_complete_it() {
         let mut state = MqttState::new(10, true);
