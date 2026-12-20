@@ -234,7 +234,8 @@ There is no new timer, cancellation, close or business retry.
 
 Both state library suites check unsent removal and drain backing.
 qos1_replay_ages_only_the_clone_and_keeps_its_slot_until_puback covers
-elapsed expiry, repeated resume and a QoS 2 sibling. runtime_v5_state checks
+partial and complete expiry on repeated resume with and without a QoS 2
+sibling. It observes replay at fixed offsets from the original send timestamp. runtime_v5_state checks
 zero expiry through PUBACK and withdrawal before transmission.
 
 ## Bound retained variable MQTT backing inside state admission

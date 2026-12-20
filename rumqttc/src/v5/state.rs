@@ -508,6 +508,10 @@ impl MqttState {
     /// Emits at most one retransmission within this connection's negotiated
     /// Receive Maximum. Call after acknowledgements and while output has room.
     pub fn next_resumed_packet(&mut self) -> Option<Packet> {
+        self.next_resumed_packet_at(Instant::now())
+    }
+
+    fn next_resumed_packet_at(&mut self, now: Instant) -> Option<Packet> {
         if let Some(id) = self.resume_acks.pop_front() {
             return self.completing_packets.get(&id).cloned();
         }
@@ -526,7 +530,7 @@ impl MqttState {
                     let elapsed = self
                         .outgoing_expiry_started
                         .get(&id)
-                        .map(|t| t.elapsed().as_secs())
+                        .map(|t| now.saturating_duration_since(*t).as_secs())
                         .unwrap_or(0);
                     // MQTT 5 §4.4 still requires retransmission at zero remaining lifetime.
                     *expiry = expiry.saturating_sub(elapsed.min(u64::from(u32::MAX)) as u32);
@@ -2470,9 +2474,9 @@ mod publication_retirement_tests {
             let mut state = expired_fixture(sibling);
             let count = state.inflight();
             let canonical = state.outgoing_pub[1].clone().unwrap();
-            for elapsed in [0, 3, 4] {
-                let started = Instant::now() - std::time::Duration::from_secs(elapsed);
-                state.outgoing_expiry_started.insert(1, started);
+            let started = state.outgoing_expiry_started[&1];
+            for (age, remaining) in [(0, 2), (1, 1), (2, 0), (3, 0)] {
+                let now = started + std::time::Duration::from_secs(age);
                 state.resume_session().unwrap();
                 let mut expected = canonical.clone();
                 expected.dup = true;
@@ -2480,16 +2484,19 @@ mod publication_retirement_tests {
                     .properties
                     .as_mut()
                     .unwrap()
-                    .message_expiry_interval = Some(if elapsed == 0 { 2 } else { 0 });
-                assert_eq!(state.next_resumed_packet(), Some(Packet::Publish(expected)));
+                    .message_expiry_interval = Some(remaining);
+                assert_eq!(
+                    state.next_resumed_packet_at(now),
+                    Some(Packet::Publish(expected))
+                );
                 assert_eq!(state.outgoing_expiry_started[&1], started);
                 assert_eq!(state.outgoing_pub[1].as_ref(), Some(&canonical));
                 if sibling {
                     assert!(
-                        matches!(state.next_resumed_packet(),Some(Packet::Publish(p)) if p.pkid==2 && p.dup)
+                        matches!(state.next_resumed_packet_at(now),Some(Packet::Publish(p)) if p.pkid==2 && p.dup)
                     );
                 }
-                assert!(state.next_resumed_packet().is_none());
+                assert!(state.next_resumed_packet_at(now).is_none());
                 assert!(state.take_publication_retirements().is_empty());
                 assert_eq!(state.inflight(), count);
             }
