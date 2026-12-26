@@ -297,3 +297,17 @@ The library recovery tests probe the first DUP separately after a written
 PUBREC and during stored PUBREC or PUBACK replay, plus undecided duplicates,
 dropped append, stale receipts, refusal, ID reuse and a delayed old PUBCOMP.
 runtime_v5_state covers synchronous completion, retained limits and initial fit.
+
+## Check a publication before reserving durable session state
+
+Boundless mqtt and mqtt5 State::stage must reject an unsupported QoS 2
+publication before saving an identifier. Otherwise a storage failure can
+end a healthy connection and mask a local refusal. Upstream sends through
+the mutating outgoing_publish path and has no separate check for the
+fork's retained memory, alias and send quota limits. Both states expose
+that same read-only portion as check_outgoing_publish. The send still
+checks live state and reports the same errors in the same order. No changes
+to cancellation, timeout, retry or close. Reassess when upstream offers
+separate validation and dispatch. Both outgoing_publish_check_precedes_any_exchange
+tests exercise rejection, no state change and subsequent sending. Boundless
+also tests the persistent writer with unavailable storage capacity.

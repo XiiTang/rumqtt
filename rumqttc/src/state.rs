@@ -681,9 +681,10 @@ impl MqttState {
         Ok(None)
     }
 
-    /// Adds next packet identifier to QoS 1 and 2 publish packets and returns
-    /// it buy wrapping publish in packet
-    fn outgoing_publish(&mut self, mut publish: Publish) -> Result<Option<Packet>, StateError> {
+    /// Check outgoing publication limits and alias use without assigning an
+    /// identifier or changing state. Sending rechecks these conditions and
+    /// validates the packet identifier against the live exchanges.
+    pub fn check_outgoing_publish(&self, publish: &Publish) -> Result<(), StateError> {
         if publish.qos != QoS::AtMostOnce {
             let collision = publish.pkid != 0
                 && self
@@ -698,6 +699,15 @@ impl MqttState {
                 0
             };
             self.fit_retained(replaced, publish.topic.len() + publish.payload.len())?;
+        }
+        Ok(())
+    }
+
+    /// Adds next packet identifier to QoS 1 and 2 publish packets and returns
+    /// it buy wrapping publish in packet
+    fn outgoing_publish(&mut self, mut publish: Publish) -> Result<Option<Packet>, StateError> {
+        self.check_outgoing_publish(&publish)?;
+        if publish.qos != QoS::AtMostOnce {
             if publish.pkid == 0 {
                 publish.pkid = self.next_available_packet_id()?;
             }
@@ -927,6 +937,21 @@ mod test {
     use crate::mqttbytes::v4::*;
     use crate::mqttbytes::*;
     use crate::{Event, Incoming, Outgoing, Request};
+
+    #[test]
+    fn outgoing_publish_check_precedes_any_exchange() {
+        let publish = build_outgoing_publish(QoS::ExactlyOnce);
+        let mut mqtt = build_mqttstate().with_retained_limit(0);
+        assert!(mqtt.check_outgoing_publish(&publish).is_err());
+        assert!(mqtt.outgoing_publish(publish.clone()).is_err());
+        assert_eq!(mqtt.last_pkid, 0);
+        assert!(mqtt.events.is_empty());
+        let mut mqtt = build_mqttstate();
+        mqtt.check_outgoing_publish(&publish).unwrap();
+        assert_eq!(mqtt.inflight, 0);
+        assert!(mqtt.events.is_empty());
+        assert!(mqtt.outgoing_publish(publish).unwrap().is_some());
+    }
 
     fn build_outgoing_publish(qos: QoS) -> Publish {
         let topic = "hello/world".to_owned();

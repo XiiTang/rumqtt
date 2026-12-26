@@ -1047,9 +1047,10 @@ impl MqttState {
         Ok(None)
     }
 
-    /// Adds next packet identifier to QoS 1 and 2 publish packets and returns
-    /// it buy wrapping publish in packet
-    fn outgoing_publish(&mut self, mut publish: Publish) -> Result<Option<Packet>, StateError> {
+    /// Check outgoing publication limits and alias use without assigning an
+    /// identifier or changing state. Sending rechecks these conditions and
+    /// validates the packet identifier against the live exchanges.
+    pub fn check_outgoing_publish(&self, publish: &Publish) -> Result<(), StateError> {
         if let Some(alias) = publish.properties.as_ref().and_then(|p| p.topic_alias) {
             if alias == 0 || alias > self.broker_topic_alias_max {
                 return Err(StateError::InvalidAlias {
@@ -1085,9 +1086,9 @@ impl MqttState {
         let retained = if publish.qos == QoS::AtMostOnce {
             0
         } else if collision {
-            Self::publication_memory_bound(&publish)
+            Self::publication_memory_bound(publish)
         } else {
-            Self::publication_clone_bytes(&publish)
+            Self::publication_clone_bytes(publish)
                 + if publish.topic.is_empty() {
                     alias
                         .and_then(|id| self.outgoing_aliases.get(&id))
@@ -1114,7 +1115,13 @@ impl MqttState {
         if retained != 0 || alias_bytes != 0 {
             self.fit_retained(replaced, retained + alias_bytes)?;
         }
+        Ok(())
+    }
 
+    /// Adds next packet identifier to QoS 1 and 2 publish packets and returns
+    /// it buy wrapping publish in packet
+    fn outgoing_publish(&mut self, mut publish: Publish) -> Result<Option<Packet>, StateError> {
+        self.check_outgoing_publish(&publish)?;
         if publish.qos != QoS::AtMostOnce {
             if publish.pkid == 0 {
                 publish.pkid = self.next_available_packet_id()?;
@@ -1721,6 +1728,21 @@ mod test {
     use super::mqttbytes::*;
     use super::{Event, Incoming, Outgoing, Request};
     use super::{MqttState, StateError};
+
+    #[test]
+    fn outgoing_publish_check_precedes_any_exchange() {
+        let publish = build_outgoing_publish(QoS::ExactlyOnce);
+        let mut mqtt = build_mqttstate().with_retained_limit(0);
+        assert!(mqtt.check_outgoing_publish(&publish).is_err());
+        assert!(mqtt.outgoing_publish(publish.clone()).is_err());
+        assert_eq!(mqtt.last_pkid, 0);
+        assert!(mqtt.events.is_empty());
+        let mut mqtt = build_mqttstate();
+        mqtt.check_outgoing_publish(&publish).unwrap();
+        assert_eq!(mqtt.inflight, 0);
+        assert!(mqtt.events.is_empty());
+        assert!(mqtt.outgoing_publish(publish).unwrap().is_some());
+    }
 
     fn build_outgoing_publish(qos: QoS) -> Publish {
         let topic = "hello/world".to_owned();
