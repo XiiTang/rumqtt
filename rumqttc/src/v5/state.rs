@@ -399,6 +399,20 @@ impl MqttState {
         pending
     }
 
+    /// After installing a resumed connection and before sending or reading,
+    /// discard inbound QoS 1 decisions and any deferred PUBACKs. The broker
+    /// can reuse the identifiers for unrelated publications.
+    pub fn retire_incoming_qos1(&mut self) {
+        self.resume_acks
+            .retain(|id| !self.incoming_ack.contains(*id));
+        for id in self.incoming_ack.ones() {
+            self.incoming_write.remove(&id);
+            self.incoming_done.remove(&id);
+            self.completing_packets.remove(&id);
+        }
+        self.incoming_ack.clear();
+    }
+
     /// Begin recovery of the same verified broker session. Alias and quota
     /// negotiation is connection-local; QoS receive/replay state is not cleared.
     /// Track whether a controlled writer may have transmitted a publication.
@@ -2169,6 +2183,39 @@ mod recovery_correctness_tests {
     fn complete(s: &mut MqttState, packet: &Packet) {
         s.acknowledgement_written(s.completion_token(packet).unwrap());
     }
+    #[test]
+    fn installed_resume_retires_only_inbound_qos1() {
+        for manual in [false, true] {
+            let mut s = MqttState::new(10, manual);
+            s.configure_receive(10, 1, 100, true).unwrap();
+            let mut p = inbound(7, QoS::AtLeastOnce);
+            let automatic = s.handle_incoming_publish(&mut p).unwrap();
+            let ack = automatic
+                .unwrap_or_else(|| s.outgoing_puback(PubAck::new(7, None)).unwrap().unwrap());
+            let old = s.completion_token(&ack).unwrap();
+            let mut other = inbound(8, QoS::ExactlyOnce);
+            let rec = s
+                .handle_incoming_publish(&mut other)
+                .unwrap()
+                .unwrap_or_else(|| s.outgoing_pubrec(PubRec::new(8, None)).unwrap().unwrap());
+            if manual {
+                admit(&mut s, 9);
+            }
+            s.resume_session().unwrap();
+            s.retire_incoming_qos1();
+            assert_eq!(s.next_resumed_packet(), Some(rec));
+            assert!(s.next_resumed_packet().is_none());
+            assert_eq!(s.incoming_inflight(), 1);
+            p.dup = true;
+            let prepared = s.prepare_incoming_publish(&mut p).unwrap().unwrap();
+            let commit = s.prepare_publish_commit(prepared).unwrap();
+            commit.accepted();
+            s.acknowledgement_written(old);
+            assert_eq!(s.incoming_inflight(), 2);
+            assert_eq!(s.acknowledgement_kind(7).is_ok(), manual);
+        }
+    }
+
     #[test]
     fn first_dup_charges_both_written_and_stored_replies() {
         for (qos, written) in [

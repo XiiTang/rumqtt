@@ -242,6 +242,13 @@ impl MqttState {
         pending
     }
 
+    /// After installing a resumed connection and before sending or reading,
+    /// discard inbound QoS 1 decisions and any deferred PUBACKs. The broker
+    /// can reuse the identifiers for unrelated publications.
+    pub fn retire_incoming_qos1(&mut self) {
+        self.incoming_ack.clear();
+    }
+
     /// Resume the same broker session without losing QoS packet identities.
     /// Track whether a controlled writer may have transmitted a publication.
     /// A cancelled request that never entered the writer must not be replayed.
@@ -937,6 +944,20 @@ mod test {
     use crate::mqttbytes::v4::*;
     use crate::mqttbytes::*;
     use crate::{Event, Incoming, Outgoing, Request};
+
+    #[test]
+    fn installed_resume_retires_only_inbound_qos1() {
+        let mut s = MqttState::new(10, true);
+        let p = build_incoming_publish(QoS::AtLeastOnce, 7);
+        let q = build_incoming_publish(QoS::ExactlyOnce, 8);
+        s.handle_incoming_publish(&p).unwrap();
+        s.handle_incoming_publish(&q).unwrap();
+        s.resume_session();
+        s.retire_incoming_qos1();
+        assert!(s.acknowledgement(7).is_err());
+        assert!(s.acknowledgement(8).is_ok());
+        assert!(s.prepare_incoming_publish(&p).unwrap().is_some());
+    }
 
     #[test]
     fn outgoing_publish_check_precedes_any_exchange() {

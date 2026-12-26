@@ -311,3 +311,18 @@ to cancellation, timeout, retry or close. Reassess when upstream offers
 separate validation and dispatch. Both outgoing_publish_check_precedes_any_exchange
 tests exercise rejection, no state change and subsequent sending. Boundless
 also tests the persistent writer with unavailable storage capacity.
+
+## Retire inbound QoS 1 on an installed connection
+
+The default upstream event loop has no Boundless handover point. The fork's
+explicit resume preserves pending decisions and reconstructs deferred
+acknowledgements, including PUBACK in MQTT 5. A broker can reuse an old ID
+on the next transport. Replaying PUBACK or accepting an old decision there
+could settle a different message. Boundless mqtt and mqtt5 resume workers
+call retire_incoming_qos1 after installation and before replay or reads.
+This opt-in step discards QoS 1 receipt state and MQTT 5 deferred PUBACKs
+including automatic replies. It does not change the existing resume API,
+retry, timeout, close, cancellation or error paths. Reassess if upstream
+provides selective retirement. Both installed_resume_retires_only_inbound_qos1
+tests check ID reuse and QoS 2 survival. MQTT 5 also checks the replay queue,
+automatic and manual replies and a late completion token.
