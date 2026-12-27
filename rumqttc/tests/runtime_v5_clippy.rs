@@ -149,13 +149,11 @@ fn incoming_event_keeps_the_packet_and_accounts_for_its_box() {
     let mut publication = publication("fixture");
     publication.qos = QoS::AtMostOnce;
     let mut packet = Packet::Publish(publication);
-    let bound = state.incoming_memory_bound(&packet);
     assert!(state.handle_incoming_packet(&mut packet).unwrap().is_none());
     assert_eq!(
         state.retained_bytes(),
         before + std::mem::size_of::<Packet>()
     );
-    assert!(state.retained_bytes() <= bound);
     match state.events.front().unwrap() {
         Event::Incoming(incoming) => assert_eq!(incoming.as_ref(), &packet),
         event => panic!("Expected incoming packet, got {event:?}"),

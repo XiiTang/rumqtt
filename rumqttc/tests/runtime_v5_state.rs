@@ -232,7 +232,7 @@ fn initial_allocation_is_admissible_before_construction_and_ping_is_correlated()
 }
 
 #[test]
-fn admission_bounds_include_table_growth_and_property_allocations() {
+fn retained_bytes_include_properties_and_incoming_aliases() {
     let mut s = MqttState::new(512, false);
     s.configure_receive(512, 512, 4096, true).unwrap();
     for id in 1..=512 {
@@ -242,20 +242,20 @@ fn admission_bounds_include_table_growth_and_property_allocations() {
             ..Default::default()
         });
         let request = Request::Publish(p);
-        let bound = s.outgoing_memory_bound(&request);
+        let before = s.retained_bytes();
         s.handle_outgoing_packet(request).unwrap();
         s.events.clear();
-        assert!(s.retained_bytes() <= bound, "outgoing allocation {id}");
+        assert!(s.retained_bytes() >= before + 64 * std::mem::size_of::<(String, String)>());
         let mut p = publish(QoS::AtLeastOnce, id, false);
         p.properties = Some(PublishProperties {
             topic_alias: Some(id),
             ..Default::default()
         });
         let mut packet = Packet::Publish(p);
-        let bound = s.incoming_memory_bound(&packet);
+        let before = s.retained_bytes();
         s.handle_incoming_packet(&mut packet).unwrap();
         s.events.clear();
-        assert!(s.retained_bytes() <= bound, "incoming allocation {id}");
+        assert!(s.retained_bytes() >= before + "fixture".len(), "alias {id}");
     }
 }
 

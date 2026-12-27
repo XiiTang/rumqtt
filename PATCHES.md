@@ -121,9 +121,11 @@ may defer receive-credit release until the emitted acknowledgement has actually
 been written, using a generation token that cannot clear a reused packet ID.
 Topic aliases use bounded owned topic bytes, independent of the received frame.
 
-The Runtime can inspect initial, retained and next-transition memory bounds before
-allocating or changing state. These bounds include collection growth and property
-allocations. Exhausted send capacity is an explicit error. The Runtime does not
+Boundless mqtt5/state.rs sets the retained limit and configures receive
+credit. The state accounts for publication properties and aliases.
+The two unused next-transition estimates and their table growth helpers
+are retired. runtime_v5_state checks retained growth and runtime_v5_clippy
+checks the incoming packet box. Exhausted send capacity is an explicit error. The Runtime does not
 use the reconnecting EventLoop or implicit replay helpers. Explicit session
 recovery remains a separate required integration.
 
