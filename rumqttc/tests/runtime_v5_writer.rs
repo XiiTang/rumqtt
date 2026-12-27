@@ -25,7 +25,7 @@ fn ordered_publish_uses_typed_values_once_and_preserves_repeated_user_order() {
     assert_eq!(bytes.as_ref(), expected);
     assert_eq!(n, expected.len());
     assert_eq!(
-        Packet::read_with_property_order(&mut bytes, Some(100)).unwrap(),
+        Packet::read_frame_with_property_order(bytes.freeze(), Some(100)).unwrap(),
         DecodedPacket {
             packet,
             property_order: order
@@ -146,7 +146,7 @@ fn disconnect_lengths_and_property_order_cover_empty_and_negative_outcomes() {
         .write_with_property_order(&mut bytes, None, &order)
         .unwrap();
     assert_eq!(
-        Packet::read_with_property_order(&mut bytes, None).unwrap(),
+        Packet::read_frame_with_property_order(bytes.freeze(), None).unwrap(),
         DecodedPacket {
             packet,
             property_order: order
@@ -194,7 +194,7 @@ fn connect_and_will_property_orders_are_independent() {
         .write_with_property_order(&mut bytes, Some(4096), &order)
         .unwrap();
     assert_eq!(
-        Packet::read_with_property_order(&mut bytes, Some(4096)).unwrap(),
+        Packet::read_frame_with_property_order(bytes.freeze(), Some(4096)).unwrap(),
         DecodedPacket {
             packet,
             property_order: order

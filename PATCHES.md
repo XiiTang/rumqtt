@@ -41,9 +41,10 @@ can record original property ordering alongside existing typed fields. No second
 property parser was introduced. Control-property tails, canonical variable
 integers, fixed-header flags, CONNACK flags and NUL strings are checked.
 
-`Packet::read_with_property_order` and `read_frame_with_property_order` expose the
-same decoder for Runtime evidence conversion. The latter accepts an immutable
-frame so the caller can retain ownership, then reclaim and erase authentication
+`Packet::read_frame_with_property_order` accepts an immutable frame from
+Boundless mqtt5/wire.rs. The runtime_v5_writer round trips use this same
+entry point. The unused mutable stream variant with order is retired.
+The caller can retain ownership, then reclaim and erase authentication
 bytes after dropping all borrowed decoded fields. Numeric reason conversions use
 the existing library tables. The public typed property structs are unchanged.
 

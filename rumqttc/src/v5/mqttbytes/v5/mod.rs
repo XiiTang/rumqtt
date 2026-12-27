@@ -74,20 +74,9 @@ pub struct DecodedPacket {
 impl Packet {
     /// Reads a stream of bytes and extracts next MQTT packet out of it
     pub fn read(stream: &mut BytesMut, max_size: Option<u32>) -> Result<Packet, Error> {
-        Self::read_traced(stream, max_size, &mut PropertyOrder::default())
-    }
-
-    /// Decode once while retaining property ordering alongside the typed fields.
-    pub fn read_with_property_order(
-        stream: &mut BytesMut,
-        max_size: Option<u32>,
-    ) -> Result<DecodedPacket, Error> {
-        let mut property_order = PropertyOrder::default();
-        let packet = Self::read_traced(stream, max_size, &mut property_order)?;
-        Ok(DecodedPacket {
-            packet,
-            property_order,
-        })
+        let fixed_header = check(stream.iter(), max_size)?;
+        let packet = stream.split_to(fixed_header.frame_length()).freeze();
+        Self::decode_frame_traced(fixed_header, packet, &mut PropertyOrder::default())
     }
 
     /// Decode exactly one immutable frame. Borrowed fields share this allocation;
@@ -106,18 +95,6 @@ impl Packet {
             packet,
             property_order,
         })
-    }
-
-    fn read_traced(
-        stream: &mut BytesMut,
-        max_size: Option<u32>,
-        order: &mut PropertyOrder,
-    ) -> Result<Packet, Error> {
-        let fixed_header = check(stream.iter(), max_size)?;
-
-        // Test with a stream with exactly the size to check border panics
-        let packet = stream.split_to(fixed_header.frame_length()).freeze();
-        Self::decode_frame_traced(fixed_header, packet, order)
     }
 
     fn decode_frame_traced(
