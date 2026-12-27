@@ -40,7 +40,14 @@ impl Connect {
         self
     }
 
-    fn len(&self) -> usize {
+    fn login_flags(&self) -> u8 {
+        self.login.as_ref().map_or(0, |login| {
+            (u8::from(!login.username.is_empty()) << 7)
+                | (u8::from(!login.password.is_empty()) << 6)
+        })
+    }
+
+    fn len(&self, login_flags: u8) -> usize {
         let mut len = 2 + "MQTT".len() // protocol name
                               + 1            // protocol version
                               + 1            // connect flags
@@ -55,7 +62,7 @@ impl Connect {
 
         // username and password len
         if let Some(login) = &self.login {
-            len += login.len();
+            len += login.len(login_flags);
         }
 
         len
@@ -98,8 +105,34 @@ impl Connect {
         Ok(connect)
     }
 
+    /// Encode an MQTT 3.1.1 CONNECT where Some(Login) supplies both fields,
+    /// including zero-length values. None supplies neither field.
+    pub fn encode_with_login_pair(&self, max_size: usize) -> Result<BytesMut, Error> {
+        let flags = if self.login.is_some() { 0xc0 } else { 0 };
+        let len = self.len(flags);
+        let size = 1 + len_len(len) + len;
+        if size > max_size {
+            return Err(Error::OutgoingPacketTooLarge {
+                pkt_size: size,
+                max: max_size,
+            });
+        }
+        let mut buffer = BytesMut::with_capacity(size);
+        self.write_fields(&mut buffer, len, flags)?;
+        Ok(buffer)
+    }
+
     pub fn write(&self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        let len = self.len();
+        let flags = self.login_flags();
+        self.write_fields(buffer, self.len(flags), flags)
+    }
+
+    fn write_fields(
+        &self,
+        buffer: &mut BytesMut,
+        len: usize,
+        login_flags: u8,
+    ) -> Result<usize, Error> {
         buffer.put_u8(0b0001_0000);
         let count = write_remaining_length(buffer, len)?;
         write_mqtt_string(buffer, "MQTT");
@@ -111,7 +144,7 @@ impl Connect {
 
         let flags_index = 1 + count + 2 + 4 + 1;
 
-        let mut connect_flags = 0;
+        let mut connect_flags = login_flags;
         if self.clean_session {
             connect_flags |= 0x02;
         }
@@ -125,7 +158,7 @@ impl Connect {
         }
 
         if let Some(login) = &self.login {
-            connect_flags |= login.write(buffer);
+            login.write(buffer, login_flags);
         }
 
         // update connect flags
@@ -134,7 +167,7 @@ impl Connect {
     }
 
     pub fn size(&self) -> usize {
-        let len = self.len();
+        let len = self.len(self.login_flags());
         let remaining_len_size = len_len(len);
 
         1 + remaining_len_size + len
@@ -239,33 +272,24 @@ impl Login {
         }
     }
 
-    fn len(&self) -> usize {
+    fn len(&self, flags: u8) -> usize {
         let mut len = 0;
-
-        if !self.username.is_empty() {
+        if flags & 0x80 != 0 {
             len += 2 + self.username.len();
         }
-
-        if !self.password.is_empty() {
+        if flags & 0x40 != 0 {
             len += 2 + self.password.len();
         }
-
         len
     }
 
-    fn write(&self, buffer: &mut BytesMut) -> u8 {
-        let mut connect_flags = 0;
-        if !self.username.is_empty() {
-            connect_flags |= 0x80;
+    fn write(&self, buffer: &mut BytesMut, flags: u8) {
+        if flags & 0x80 != 0 {
             write_mqtt_string(buffer, &self.username);
         }
-
-        if !self.password.is_empty() {
-            connect_flags |= 0x40;
+        if flags & 0x40 != 0 {
             write_mqtt_string(buffer, &self.password);
         }
-
-        connect_flags
     }
 
     pub fn validate(&self, username: &str, password: &str) -> bool {
@@ -278,6 +302,41 @@ mod test {
     use super::*;
     use bytes::BytesMut;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn paired_login_counts_empty_fields_before_the_packet_limit() {
+        let mut connect = Connect::new("a");
+        let absent = connect.encode_with_login_pair(15).unwrap();
+        assert_eq!(absent[9], 2);
+        assert_eq!(absent.len(), 15);
+        for (user, password, suffix) in [
+            ("", "p", &b"\0\0\0\x01p"[..]),
+            ("u", "", b"\0\x01u\0\0"),
+            ("", "", b"\0\0\0\0"),
+            ("u", "p", b"\0\x01u\0\x01p"),
+        ] {
+            connect.set_login(user, password);
+            let size = absent.len() + suffix.len();
+            let bytes = connect.encode_with_login_pair(size).unwrap();
+            assert_eq!(bytes[9], 0xc2);
+            assert_eq!(bytes[1] as usize, size - 2);
+            assert_eq!(&bytes[absent.len()..], suffix);
+            assert!(matches!(
+                connect.encode_with_login_pair(size - 1),
+                Err(Error::OutgoingPacketTooLarge { pkt_size, .. }) if pkt_size == size
+            ));
+        }
+        // Remaining Length crosses 127 only when both length prefixes count.
+        connect.client_id = "a".repeat(112);
+        connect.set_login("", "");
+        let bytes = connect.encode_with_login_pair(131).unwrap();
+        assert_eq!(&bytes[..3], &[0x10, 0x80, 1]);
+        assert_eq!(bytes[10], 0xc2);
+        assert_eq!(bytes.len(), 131);
+        let mut legacy = BytesMut::new();
+        assert_eq!(connect.write(&mut legacy).unwrap(), connect.size());
+        assert_eq!(legacy[9], 2);
+    }
 
     #[test]
     fn connect_parsing_works() {

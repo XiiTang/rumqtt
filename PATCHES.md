@@ -329,3 +329,22 @@ retry, timeout, close, cancellation or error paths. Reassess if upstream
 provides selective retirement. Both installed_resume_retires_only_inbound_qos1
 tests check ID reuse and QoS 2 survival. MQTT 5 also checks the replay queue,
 automatic and manual replies and a late completion token.
+
+## Paired MQTT 3.1.1 CONNECT credentials
+
+Boundless #2396 supplies either both login fields or neither. A JSON
+pointer can select an empty string for either or both. Upstream 0.25.1
+and e886a788 infer each flag from nonempty text, losing the distinction
+and potentially sending a password without the User Name Flag. See
+[rumqtt #1088](https://github.com/bytebeamio/rumqtt/issues/1088) and
+[rumqtt #1083](https://github.com/bytebeamio/rumqtt/issues/1083).
+
+Boundless mqtt/resume.rs uses Connect::encode_with_login_pair on the
+first connection and every resume. It counts and writes both length
+prefixes for Some(Login) and neither for None. The maximum check uses
+the resulting packet size before allocation. The standard size, write
+and read paths retain upstream's treatment of absent fields, including
+username-only clients. No transport, timeout, close or retry path changes.
+The paired_login_counts_empty_fields_before_the_packet_limit test checks
+both flags, exact sizes, rejection and the Remaining Length width change.
+Retire this when upstream can express the same pair on the wire.
